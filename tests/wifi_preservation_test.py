@@ -106,6 +106,19 @@ expected_server = expected_server.replace(
     "                    ESCALA_TEMPORAL();")
 actual_server = actual_server.replace("                    actualizarEscalaTemperatura();",
                                       "                    ESCALA_TEMPORAL();")
+# La escala de humedad se verifica en web_interface_test.cjs; normalizar solamente
+# sus dos funciones, la division de 5 % y la sustitucion del ajuste por muestra.
+for name in ["calcularEscalaHumedad", "actualizarEscalaHumedad"]:
+    actual = function(actual_server, name)
+    actual_server = actual_server.replace("function " + actual, "")
+assert actual_server.count("                                stepSize: 5,\n") == 1
+actual_server = actual_server.replace("                                stepSize: 5,\n", "")
+expected_server = expected_server.replace(
+    "                    humChart.options.scales.y.min = d.hum - 2;\n"
+    "                    humChart.options.scales.y.max = d.hum + 2;",
+    "                    ESCALA_HUMEDAD();")
+actual_server = actual_server.replace("                    actualizarEscalaHumedad();",
+                                      "                    ESCALA_HUMEDAD();")
 def without_temp_chart(text):
     start = "            tempChart = new Chart(tctx, {"
     end = "            humChart = new Chart(hctx, {"

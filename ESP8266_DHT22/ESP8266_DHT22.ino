@@ -2209,6 +2209,7 @@ void loop() {
                                 lineWidth: 1
                             },
                             ticks: {
+                                stepSize: 5,
                                 callback: function (v) {
                                     return v.toFixed(0);
                                 }
@@ -2342,6 +2343,59 @@ void loop() {
             }
         }
 
+        function calcularEscalaHumedad(minimo, maximo) {
+            const paso = 5;
+            const rangoMinimo = 20;
+            let inferior = Math.floor(minimo / paso) * paso;
+            let superior = Math.ceil(maximo / paso) * paso;
+
+            if (superior - inferior < rangoMinimo) {
+                const centro = Math.round(((minimo + maximo) / 2) / paso) * paso;
+                inferior = centro - rangoMinimo / 2;
+                superior = centro + rangoMinimo / 2;
+            }
+
+            if (inferior < 0) {
+                superior -= inferior;
+                inferior = 0;
+            }
+            if (superior > 100) {
+                inferior -= superior - 100;
+                superior = 100;
+            }
+
+            return {
+                min: Math.max(0, inferior),
+                max: Math.min(100, superior)
+            };
+        }
+
+        function actualizarEscalaHumedad() {
+            const valores = humChart.data.datasets[0].data;
+            if (!valores.length) return;
+
+            const minimo = Math.max(0, Math.min(...valores));
+            const maximo = Math.min(100, Math.max(...valores));
+            const eje = humChart.options.scales.y;
+            const escalaNecesaria = calcularEscalaHumedad(minimo, maximo);
+
+            if (eje.min === undefined || eje.max === undefined) {
+                eje.min = escalaNecesaria.min;
+                eje.max = escalaNecesaria.max;
+                return;
+            }
+
+            const fueraDeEscala = minimo < eje.min || maximo > eje.max;
+            const puedeReducirse = eje.max - eje.min > 20 &&
+                escalaNecesaria.max - escalaNecesaria.min <= eje.max - eje.min - 10 &&
+                minimo >= eje.min + 5 && maximo <= eje.max - 5;
+
+            if (fueraDeEscala || puedeReducirse) {
+                eje.min = escalaNecesaria.min;
+                eje.max = escalaNecesaria.max;
+            }
+        }
+
         function actualizarClimaExterior(weather, offline = false) {
             const status = document.getElementById('weatherStatus');
             if (offline) {
@@ -2465,9 +2519,7 @@ void loop() {
                     agregarPunto(humChart, d.time, d.hum, 40);
 
                     actualizarEscalaTemperatura();
-
-                    humChart.options.scales.y.min = d.hum - 2;
-                    humChart.options.scales.y.max = d.hum + 2;
+                    actualizarEscalaHumedad();
 
                     tempChart.update();
                     humChart.update();

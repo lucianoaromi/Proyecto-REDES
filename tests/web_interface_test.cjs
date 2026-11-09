@@ -231,6 +231,52 @@ const path = require('node:path');
         assert.ok(escalaInicial.pixelDelta05 > escalaInicial.chartHeight * 0.15);
         assert.ok(escalaInicial.pixelDelta05 < escalaInicial.chartHeight * 0.20);
 
+        // La humedad usa una ventana estable minima de 20 puntos, con divisiones de 5 %.
+        const escalaHumedadInicial = await page.evaluate(() => ({
+            min: humChart.options.scales.y.min,
+            max: humChart.options.scales.y.max,
+            step: humChart.options.scales.y.ticks.stepSize,
+            ticks: humChart.scales.y.ticks.map(t => t.value),
+            delta2: Math.abs(humChart.scales.y.getPixelForValue(54) -
+                humChart.scales.y.getPixelForValue(52)),
+            delta3: Math.abs(humChart.scales.y.getPixelForValue(55) -
+                humChart.scales.y.getPixelForValue(52)),
+            delta6: Math.abs(humChart.scales.y.getPixelForValue(58) -
+                humChart.scales.y.getPixelForValue(52)),
+            delta8: Math.abs(humChart.scales.y.getPixelForValue(60) -
+                humChart.scales.y.getPixelForValue(52)),
+            alto: humChart.chartArea.bottom - humChart.chartArea.top
+        }));
+        assert.deepEqual(
+            { min: escalaHumedadInicial.min, max: escalaHumedadInicial.max },
+            { min: 40, max: 60 });
+        assert.equal(escalaHumedadInicial.step, 5);
+        assert.ok(escalaHumedadInicial.ticks.slice(1).every((tick, i) =>
+            Math.abs(tick - escalaHumedadInicial.ticks[i] - 5) < 0.001));
+        assert.ok(escalaHumedadInicial.delta2 <= escalaHumedadInicial.alto * 0.11);
+        assert.ok(escalaHumedadInicial.delta3 <= escalaHumedadInicial.alto * 0.16);
+        assert.ok(escalaHumedadInicial.delta6 >= escalaHumedadInicial.alto * 0.29);
+        assert.ok(escalaHumedadInicial.delta8 >= escalaHumedadInicial.alto * 0.39);
+
+        const probarEscalaHumedad = values => page.evaluate(valores => {
+            humChart.data.labels = valores.map((_, i) => `humedad-${i}`);
+            humChart.data.datasets[0].data = valores;
+            actualizarEscalaHumedad();
+            humChart.update();
+            const eje = humChart.options.scales.y;
+            return { min: eje.min, max: eje.max };
+        }, values);
+        assert.deepEqual(await probarEscalaHumedad([49, 52, 54, 55]),
+            { min: 40, max: 60 });
+        assert.deepEqual(await probarEscalaHumedad([1, 3, 8]), { min: 0, max: 20 });
+        assert.deepEqual(await probarEscalaHumedad([92, 97, 99]), { min: 80, max: 100 });
+        const humedadAmplia = await probarEscalaHumedad([8, 64, 92]);
+        assert.ok(humedadAmplia.min <= 8 && humedadAmplia.max >= 92);
+        assert.ok(humedadAmplia.min >= 0 && humedadAmplia.max <= 100);
+        assert.deepEqual(await probarEscalaHumedad([9, 63, 91]), humedadAmplia);
+        assert.deepEqual(await probarEscalaHumedad([51, 52, 53]), { min: 40, max: 60 });
+        assert.deepEqual(await probarEscalaHumedad([50, 52, 54]), { min: 40, max: 60 });
+
         for (const temp of [26.7, 26.2, 26.7]) {
             state.temp = temp;
             await page.evaluate(() => actualizarDatos());
