@@ -1,5 +1,6 @@
 // Pruebas nativas sin red: ejecutan el mismo parser y lector que el firmware.
 #include "weather_json.h"
+#include "rain_detection.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -40,13 +41,13 @@ static void require(bool value, const std::string &message) {
 
 static bool same(const WeatherReadings &a, const WeatherReadings &b) {
   return a.temperature == b.temperature && a.currentPrecip == b.currentPrecip &&
-      a.willRain == b.willRain && a.rainChance == b.rainChance && a.dailyPrecip == b.dailyPrecip && a.humidity == b.humidity;
+      a.conditionCode == b.conditionCode && a.willRain == b.willRain && a.rainChance == b.rainChance && a.dailyPrecip == b.dailyPrecip && a.humidity == b.humidity;
 }
 
 static std::string fixture(const std::string &temp = "35", const std::string &precip = "0.85",
                            const std::string &will = "1", const std::string &chance = "75",
                            const std::string &daily = "0.4", int omit = -1,
-                           const std::string &humidity = "64") {
+                           const std::string &humidity = "64", const std::string &code = "1000") {
   const char *keys[] = {"temp_c", "precip_mm", "daily_will_it_rain",
                         "daily_chance_of_rain", "totalprecip_mm", "humidity"};
   std::string values[] = {temp, precip, will, chance, daily, humidity};
@@ -57,7 +58,7 @@ static std::string fixture(const std::string &temp = "35", const std::string &pr
     if (!object.empty()) object += ',';
     object += std::string("\"") + keys[i] + "\":" + values[i];
   }
-  return "{\"current\":{" + current + "},\"forecast\":{\"forecastday\":[{\"day\":{" + day + "}}]}}";
+  return "{\"current\":{" + current + ",\"condition\":{\"code\":" + code + "}},\"forecast\":{\"forecastday\":[{\"day\":{" + day + "}}]}}";
 }
 
 static WeatherReadings check(const std::string &label, FakeClient client, int length,
@@ -65,7 +66,7 @@ static WeatherReadings check(const std::string &label, FakeClient client, int le
   ++cases;
   FakeClock::ticks = start;
   if (start) client.nextByte = start;
-  const WeatherReadings previous = {-20, 9, 1, 99, 10, 31};
+  const WeatherReadings previous = {-20, 9, 1000, 1, 99, 10, 31};
   WeatherReadings output = previous;
   size_t bytesRead = 0;
   WeatherJsonStatus status = readWeatherResponse<FakeClient, FakeClock>(
@@ -87,14 +88,33 @@ static WeatherReadings check(const std::string &label, const std::string &body,
 }
 
 int main() {
+  require(currentRainCriterion(0, 1000) == RainCriterion::None, "sin lluvia");
+  require(currentRainCriterion(0, 1030) == RainCriterion::None, "niebla no es lluvia");
+  require(currentRainCriterion(0, 1063) == RainCriterion::None, "lluvia posible no es actual");
+  require(currentRainCriterion(0, 1150) == RainCriterion::None, "llovizna dispersa no es confirmacion local");
+  require(currentRainCriterion(0, 1153) == RainCriterion::Condition, "llovizna sin acumulado");
+  require(currentRainCriterion(0, 1183) == RainCriterion::Condition, "lluvia ligera sin acumulado");
+  require(currentRainCriterion(0, 1189) == RainCriterion::Condition, "lluvia moderada");
+  require(currentRainCriterion(0, 1195) == RainCriterion::Condition, "lluvia intensa");
+  require(currentRainCriterion(0, 1240) == RainCriterion::Condition, "chubasco ligero");
+  require(currentRainCriterion(0, 1276) == RainCriterion::Condition, "tormenta con lluvia");
+  require(currentRainCriterion(0, 1273) == RainCriterion::None, "tormenta con lluvia dispersa no confirma lluvia local");
+  require(currentRainCriterion(0, 1186) == RainCriterion::None, "lluvia intermitente no confirma lluvia actual");
+  require(currentRainCriterion(0.1f, 1000) == RainCriterion::Measured, "precipitacion ligera medida");
+  require(currentRainCriterion(2.5f, 1000) == RainCriterion::Measured, "precipitacion moderada medida");
+  require(currentRainCriterion(10.0f, 1000) == RainCriterion::Measured, "precipitacion intensa medida");
+  require(currentRainCriterion(0.2f, 1063) == RainCriterion::Measured, "medicion prevalece sobre codigo posible");
   const std::string valid = fixture();
-  const WeatherReadings expected = {35, 0.85f, 1, 75, 0.4f, 64};
-  require(same(check("seis campos", valid, WeatherJsonStatus::Ok), expected), "valores exactos");
-  const WeatherReadings zero = {0, 0, 0, 0, 0, 0};
+  const WeatherReadings expected = {35, 0.85f, 1000, 1, 75, 0.4f, 64};
+  require(same(check("siete campos", valid, WeatherJsonStatus::Ok), expected), "valores exactos");
+  const WeatherReadings zero = {0, 0, 1000, 0, 0, 0, 0};
   require(same(check("ceros validos", fixture("0", "0", "0", "0", "0", -1, "0"), WeatherJsonStatus::Ok), zero),
           "ceros no confundidos con ausencia");
   require(check("temperatura negativa", fixture("-5.25"), WeatherJsonStatus::Ok).temperature == -5.25f,
           "temperatura negativa");
+  check("codigo de condicion ausente", "{\"current\":{\"temp_c\":20,\"precip_mm\":0,\"humidity\":50},\"forecast\":{\"forecastday\":[{\"day\":{\"daily_will_it_rain\":0,\"daily_chance_of_rain\":0,\"totalprecip_mm\":0}}]}}", WeatherJsonStatus::InvalidFields);
+  check("codigo de condicion invalido", fixture("35", "0", "0", "0", "0", -1, "64", "\"rain\""), WeatherJsonStatus::InvalidFields);
+  check("codigo de condicion cero", fixture("35", "0", "0", "0", "0", -1, "64", "0"), WeatherJsonStatus::InvalidFields);
 
   for (int i = 0; i < 6; ++i) {
     check("campo ausente " + std::to_string(i), fixture("35", "0.85", "1", "75", "0.4", i),
@@ -142,7 +162,7 @@ int main() {
   const std::string large = "{\"forecast\":{\"forecastday\":[{\"hour\":[{\"temp_c\":99,\"precip_mm\":99,"
       "\"unused\":\"" + std::string(24000, 'x') + "\"}],\"day\":{\"daily_will_it_rain\":1,"
       "\"daily_chance_of_rain\":75,\"totalprecip_mm\":0.4}}]},"
-      "\"current\":{\"humidity\":64,\"precip_mm\":0.85,\"temp_c\":35}}";
+      "\"current\":{\"humidity\":64,\"condition\":{\"code\":1000},\"precip_mm\":0.85,\"temp_c\":35}}";
   require(same(check("mas de 24 KiB y orden distinto", large, WeatherJsonStatus::Ok), expected),
           "seleccion por estructura, no por primera coincidencia");
   check("corte en campo descartado", large.substr(0, 8192), WeatherJsonStatus::InvalidJson);
@@ -163,7 +183,7 @@ int main() {
   check("goteo de bytes", client, -1, WeatherJsonStatus::Timeout);
   check("overflow de millis", client, -1, WeatherJsonStatus::Timeout, UINT32_MAX - 100);
 
-  std::cout << "PASS: " << cases << " casos; seis campos, tipos, truncamientos, framing y timeout.\n";
+  std::cout << "PASS: " << cases << " casos; siete campos, tipos, truncamientos, framing y timeout.\n";
   std::cout << "Capacidades del host: filtro=" << WEATHER_FILTER_CAPACITY
             << ", documento=" << WEATHER_JSON_CAPACITY
             << "; no son mediciones de heap del ESP8266.\n";

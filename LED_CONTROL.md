@@ -124,3 +124,48 @@ evitando mutaciones por GET y formularios simples de otros sitios.
 Las operaciones HTTPS síncronas existentes pueden demorar la atención HTTP;
 este cambio no modifica sus tiempos ni prioridades. Dos navegadores que envíen
 órdenes distintas se resuelven en el orden en que el dispositivo las procese.
+
+## Contexto web de D6/D7
+
+`GET /data` conserva sus campos y agrega `ledContext`:
+`d6` (manual/unavailable/hot/normal), `d7`
+(manual/unavailable/test/rain/forecast/dry), `criterion`
+(none/precip/condition), `window` (ráfaga activa), `precip` (mm o null),
+`code` (código WeatherAPI o null) y `threshold` (35 °C).
+Los estados instantáneos siguen en `led.d6` y `led.d7`; fecha, temperatura,
+validez y antigüedad se reutilizan de `weather`.
+
+El motivo D6 procede del estado automático calculado por `LedApiControl`;
+D7 utiliza los indicadores de lluvia y el criterio de `rain_detection.h`
+guardados en la última respuesta válida. JavaScript solo traduce esos motivos.
+No evalúa umbrales de precipitación ni códigos meteorológicos.
+
+La tarjeta muestra únicamente dos líneas bajo el switch, una por LED, con
+estado y motivo breve. No muestra fechas, códigos ni umbrales en este bloque;
+esos datos permanecen en el JSON. En manual indica «Control manual» y en
+automático diferencia temperatura normal/elevada, lluvia, pronóstico y ausencia
+de datos. D7 se presenta como «Intermitente» durante todo el patrón, con
+«Pronóstico (pausa)» entre ráfagas. Los datos antiguos se advierten en la misma
+línea; el pronóstico antiguo continúa identificado como tal. Un fallo HTTP local
+indica «Sin confirmar — Sin conexión». Tras una orden manual confirmada se informa inmediatamente
+el modo; después de regresar a automático se espera el siguiente `/data` para
+confirmar el motivo. No se agregan solicitudes ni escrituras en SPIFFS.
+
+El estado de D7 es una muestra cada dos segundos, no una animación de todos
+los destellos de 500 ms. El texto de pronóstico explica tanto la ráfaga como
+la pausa de cuatro minutos. HTTPS puede retrasar el polling existente.
+
+Para verificar en hardware: comparar el texto con el Monitor Serie y los LEDs,
+probar ON/OFF manual y regreso a automático desde dos navegadores, esperar una
+ráfaga y su pausa cuando exista pronóstico, y comprobar fecha/aviso tras un fallo
+y una recuperación de WeatherAPI. Los casos meteorológicos no presentes deben
+considerarse probados solo mediante simulación.
+
+Validación de esta etapa: NodeMCU, Core 3.1.2 y ArduinoJson 6.21.6 compilan.
+Frente a la versión previa con detección de lluvia: RAM global
+36.872 → 37.028 bytes (+156), IRAM/caché 61.883 bytes (sin cambio), flash
+566.228 → 571.552 bytes (+5.324). No son mediciones del heap bajo TLS real.
+Pasan 21 respuestas del endpoint real, 55 verificaciones LED/Ticker, interfaz
+en cinco anchos, 36 casos DHT/historial, 40 casos CSV, tiempos HTTP con y sin
+diagnóstico y comparación de preservación. El navegador de pruebas imprimió
+PASS y quedó esperando su cierre; se detuvo después de completar las aserciones.

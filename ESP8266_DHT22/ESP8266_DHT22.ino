@@ -28,6 +28,9 @@
 // HTTP_CLIENTS_BEGIN
 #include "http_active_clients.h"
 #include "csv_weather_format.h"
+#include "rain_detection.h"
+#include "local_average.h"
+LocalAverage localAverage;
 HttpActiveClients httpClients;
 // HTTP_CLIENTS_END
 
@@ -37,7 +40,7 @@ HttpActiveClients httpClients;
 // =============================
 // Brillo del LED de lluvia (Core 3.1.2: 0 = apagado, 255 = máximo)
 // =============================
-const uint16_t BRILLO_LLUVIA = 15; 
+const uint16_t BRILLO_LLUVIA = 64; // ~25 % del PWM 0..255; igual al brillo manual probado.
 const uint16_t BRILLO_LLUVIA_MANUAL = 64; // Core 3.1.2: PWM 0..255 (~25%).
 
 
@@ -139,6 +142,10 @@ LedApiControl ledApi(LED_API, cambiarControlLluvia, estadoLedLluvia);
 
 float tempApi   = NAN;   // última temperatura desde la API
 float humApi    = NAN;
+// Contexto de la ultima respuesta valida, exclusivamente informativo.
+float precipApi = NAN;
+int conditionCodeApi = 0;
+RainCriterion rainCriterionApi = RainCriterion::None;
 time_t weatherLastSuccessTime = 0;
 unsigned long weatherLastSuccessMillis = 0;
 bool weatherLastAttemptOk = false;
@@ -911,8 +918,7 @@ bool actualizarClimaApi() {
     return false;
   }
 
-  // Publicar el conjunto solo cuando el cuerpo completo y los cinco campos son validos.
-  const float UMBRAL_PRECIP_ACTUAL = 0.85f;
+  // Publicar el conjunto solo cuando el cuerpo completo y todos los campos son validos.
   const int   UMBRAL_CHANCE_PRONOSTICO = 75;
   const float UMBRAL_PRECIP_PRONOSTICO = 0.4f;
   tempApi = readings.temperature;
@@ -920,19 +926,29 @@ bool actualizarClimaApi() {
   weatherLastSuccessTime = time(nullptr);
   weatherLastSuccessMillis = millis();
   weatherLastAttemptOk = true;
-  lluviaApi = readings.currentPrecip > UMBRAL_PRECIP_ACTUAL;
+  const RainCriterion criterioActual = currentRainCriterion(readings.currentPrecip, readings.conditionCode);
+  precipApi = readings.currentPrecip;
+  conditionCodeApi = readings.conditionCode;
+  rainCriterionApi = criterioActual;
+  lluviaApi = criterioActual != RainCriterion::None;
   lluviaPronosticoApi = readings.willRain == 1 &&
       (readings.rainChance >= UMBRAL_CHANCE_PRONOSTICO ||
        readings.dailyPrecip >= UMBRAL_PRECIP_PRONOSTICO);
 
   Serial.printf("[API] Temp API = %.1f C\n", tempApi);
   Serial.printf("[API] Precip_mm (actual) = %.2f\n", readings.currentPrecip);
+  Serial.printf("[API] condition.code = %d | criterio actual = %s\n", readings.conditionCode,
+                criterioActual == RainCriterion::Measured ? "precipitacion positiva" :
+                criterioActual == RainCriterion::Condition ? "codigo lluvia presente" : "sin lluvia actual");
   Serial.printf("[API] daily_will_it_rain = %d\n", readings.willRain);
   Serial.printf("[API] daily_chance_of_rain = %d%%\n", readings.rainChance);
   Serial.printf("[API] totalprecip_mm (dia) = %.2f\n", readings.dailyPrecip);
   Serial.printf("[API] lluvia actual = %s | lluvia pronosticada = %s\n",
                 lluviaApi ? "SI" : "NO", lluviaPronosticoApi ? "SI" : "NO");
   actualizarPatronLluvia();
+  Serial.printf("[API] D7 = %s | modo = %s | patron = %s | ultima consulta = OK\n",
+                rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO",
+                rainPatternEnabled ? "PRONOSTICO" : lluviaApi ? "LLUVIA ACTUAL" : "APAGADO");
 
   // --------- LED DE TEMPERATURA ----------
   ledApi.weather(tempApi);
@@ -1032,6 +1048,10 @@ void atenderServiciosExternos() {
     DIAG_REINICIAR_INTENTO_WEATHER();
     unsigned long inicioOperacion = millis();
     bool actualizado = actualizarClimaApi();
+    if (!actualizado) {
+      Serial.printf("[API] D7 = %s | modo = %s | ultima consulta = ERROR; se conserva el ultimo clima valido\n",
+                    rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO");
+    }
     if (actualizado) climaInicialPendiente = false;
     DIAG_FIN(ServicioDiag::WeatherAPI, inicioOperacion, actualizado,
              DIAG_HUBO_INTENTO_WEATHER());
@@ -1158,6 +1178,29 @@ void imprimirClimaExterior(Print &output) {
   output.print(stale ? "true}" : "false}");
 }
 
+void imprimirContextoLed(Print &output) {
+  const bool valid = weatherLastSuccessTime > 0 && isfinite(tempApi) && isfinite(humApi);
+  const bool manual = ledApi.manual();
+  output.print(",\"ledContext\":{\"d6\":\"");
+  output.print(manual ? "manual" : !valid ? "unavailable" :
+               ledApi.automaticOn() ? "hot" : "normal");
+  output.print("\",\"d7\":\"");
+  output.print(manual ? "manual" : MODO_PRUEBA_LLUVIA ? "test" : !valid ? "unavailable" :
+               lluviaApi ? "rain" : lluviaPronosticoApi ? "forecast" : "dry");
+  output.print("\",\"criterion\":\"");
+  output.print(!valid ? "none" : rainCriterionApi == RainCriterion::Measured ? "precip" :
+               rainCriterionApi == RainCriterion::Condition ? "condition" : "none");
+  output.print("\",\"window\":");
+  output.print(rainWindowActive ? "true" : "false");
+  output.print(",\"precip\":");
+  if (valid && isfinite(precipApi)) output.print(precipApi, 2); else output.print("null");
+  output.print(",\"code\":");
+  if (valid && conditionCodeApi > 0) output.print(conditionCodeApi); else output.print("null");
+  output.print(",\"threshold\":");
+  output.print(LedApiControl::TEMPERATURE_THRESHOLD_C, 2);
+  output.print("}");
+}
+
 void loop() {
   wifiProvisioning.process();
   if (!serviciosRedIniciados && wifiProvisioning.ready()) {
@@ -1185,6 +1228,7 @@ void loop() {
     if (leerDHT()) {
       float tUso = isnan(tempFiltrada) ? TEMPERATURA : tempFiltrada;
       float hUso = isnan(humFiltrada)  ? HUMEDAD     : humFiltrada;
+      localAverage.add(millis(), tUso, hUso);
 
       Serial.printf("Temp (filtrada): %.1f C | Hum (filtrada): %.0f %%\n", tUso, hUso);
 
@@ -1278,6 +1322,12 @@ void loop() {
     client.print(tOut, 1);
     client.print(",\"hum\":");
     client.print(hOut, 0);
+    float avgT, avgH;
+    bool avgValid = localAverage.get(millis(), avgT, avgH);
+    client.print(",\"tempAvg\":");
+    if (avgValid) client.print(avgT, 1); else client.print("null");
+    client.print(",\"humAvg\":");
+    if (avgValid) client.print(avgH, 0); else client.print("null");
     client.print(",\"tmin\":");
     client.print(tempMin, 1);
     client.print(",\"tmax\":");
@@ -1330,6 +1380,7 @@ void loop() {
     // LED_CONTROL_BEGIN
     client.print(",\"led\":");
     ledApi.printState(client);
+    imprimirContextoLed(client);
     // LED_CONTROL_END
     client.println("}");
 
@@ -1780,7 +1831,14 @@ void loop() {
         }
 
         /* LED_CONTROL_BEGIN */
-        .card-heading.local-heading { align-items: flex-start; flex-wrap: nowrap; gap: 8px; }
+        .card-heading.local-heading { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+        .environment-card[aria-labelledby="weatherTitle"] .card-heading { margin-bottom: 12px; }
+        .led-context { min-width: 0; margin-bottom: 12px; font-size: 11px; line-height: 1.4; color: #AAA; }
+        .led-context span { display: block; white-space: nowrap; }
+        .led-context span::before { content: ''; display: inline-block; width: 7px; height: 7px;
+            margin: 0 5px 1px 0; border-radius: 50%; vertical-align: middle; }
+        #ledD6Info::before { background: #E65A5A; }
+        #ledD7Info::before { background: #E8C45A; }
         .led-control { margin-left: auto; text-align: right; font-size: 11px; color: #AAA; }
         .led-switch { display: flex; align-items: center; gap: 6px; margin-left: auto;
             background: none; border: 0; padding: 6px 0; min-height: 44px; color: #EEE; cursor: pointer; font: inherit; }
@@ -1795,6 +1853,7 @@ void loop() {
         .led-auto:disabled { color: #999; text-decoration: none; cursor: default; }
         #ledError { display: block; max-width: 140px; color: #FFB4A9; }
         @media (max-width: 400px) {
+            .led-context { font-size: 10px; }
             .local-heading .card-title-group { gap: 6px; }
             .local-heading h2 { font-size: 16px; }
             .local-heading .card-symbol { font-size: 24px; }
@@ -1875,11 +1934,33 @@ void loop() {
             .panel.header-panel { flex-direction: column; align-items: flex-start; }
             .header-update { align-items: flex-start; margin-left: 41px; }
             .card-heading { flex-wrap: wrap; gap: 10px; }
-            .weather-status { margin-left: 42px; }
             .environment-card { padding: 18px; }
             .reading .value, .reading #temp, .reading #hum { font-size: 34px; }
             .extrema-row { font-size: 12px; }
         }
+
+        /* WEATHER_HEADER_LAYOUT_BEGIN */
+        @media (min-width: 681px) {
+            .environment-card[aria-labelledby="weatherTitle"] .card-heading { margin-bottom: 24px; }
+            .environment-card[aria-labelledby="weatherTitle"] .led-context { margin-bottom: 8px; }
+            .environment-card .metric-grid { padding-top: 12px; }
+            .environment-card .card-details { padding-top: 8px; }
+        }
+        @media (max-width: 680px) {
+            /* El espacio flexible queda sobre las mediciones; ambos pies reservan lo mismo. */
+            .environment-grid { grid-auto-rows: 1fr; }
+            .environment-card .metric-grid { margin-top: auto; }
+            .environment-card .card-details { margin-top: 0; min-height: 5.25rem; }
+            .environment-card[aria-labelledby="weatherTitle"] .card-heading {
+                display: grid; grid-template-columns: minmax(0, 1fr) auto;
+                align-items: start; gap: 8px;
+            }
+            .environment-card[aria-labelledby="weatherTitle"] .card-title-group { gap: 6px; }
+            .environment-card[aria-labelledby="weatherTitle"] .card-title-group > div { min-width: 0; }
+            .environment-card[aria-labelledby="weatherTitle"] .card-symbol { flex-shrink: 0; }
+            .weather-status { white-space: nowrap; padding: 5px 6px; }
+        }
+        /* WEATHER_HEADER_LAYOUT_END */
 
         .panel-csv {
             max-width: 220px;
@@ -2033,7 +2114,7 @@ void loop() {
                     <span class="material-symbols-rounded card-symbol" aria-hidden="true">sensors</span>
                     <div>
                         <h2 id="localTitle">Sensor local</h2>
-                        <p class="card-subtitle">DHT22 · ESP8266</p>
+                        <p class="card-subtitle">Promedio 3 min</p>
                     </div>
                 </div>
                 <!-- LED_CONTROL_BEGIN -->
@@ -2075,6 +2156,12 @@ void loop() {
                 </div>
                 <span id="weatherStatus" class="weather-status" data-state="empty" role="status">Sin datos</span>
             </header>
+            <!-- LED_CONTROL_BEGIN -->
+            <div class="led-context" aria-label="Estado y motivos de los LEDs">
+                <span id="ledD6Info">Rojo · Sin confirmar</span>
+                <span id="ledD7Info">Amarillo · Sin confirmar</span>
+            </div>
+            <!-- LED_CONTROL_END -->
             <div class="metric-grid">
                 <div>
                     <div class="section-title"><span class="icon icon-temp" aria-hidden="true">wb_sunny</span>Temperatura</div>
@@ -2432,9 +2519,37 @@ void loop() {
                 `D6 ${state.d6 ? 'ON' : 'OFF'} · D7 ${state.d7 ? 'ON' : 'OFF'}`;
             document.getElementById('ledSwitch').disabled = ledPending;
             document.getElementById('ledAuto').disabled = ledPending || state.mode === 'auto';
+            mostrarContextoLed(state);
+        }
+
+        function mostrarContextoLed(state, context = null, weather = null) {
+            const manual = state.mode === 'manual';
+            let d6 = 'Confirmando motivo';
+            let d7 = 'Confirmando motivo';
+            const forecast = !manual && context && context.d7 === 'forecast';
+            if (manual) {
+                d6 = d7 = 'Control manual';
+            } else if (context && weather) {
+                if (!weather.valid) d6 = d7 = 'Sin datos meteorológicos';
+                else if (weather.stale) {
+                    d6 = 'Datos meteorológicos antiguos';
+                    d7 = forecast ? `Pronóstico antiguo${context.window ? '' : ' (pausa)'}` : 'Datos meteorológicos antiguos';
+                } else {
+                    if (['hot', 'normal'].includes(context.d6) && Number.isFinite(context.threshold))
+                        d6 = `Temperatura ${context.d6 === 'hot' ? '≥' : 'menor a'} ${context.threshold.toLocaleString('es-AR')} °C`;
+                    if (context.d7 === 'rain') d7 = 'Lluvia detectada' + (Number.isFinite(context.precip) ? ` (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)` : '');
+                    else if (forecast) d7 = context.window ? 'Pronóstico de lluvia' : 'Pronóstico (pausa)';
+                    else if (context.d7 === 'dry') d7 = 'Sin lluvia detectada';
+                    else if (context.d7 === 'test') d7 = 'Prueba de lluvia';
+                }
+            }
+            document.getElementById('ledD6Info').textContent = `Rojo · ${state.d6 ? 'Encendido' : 'Apagado'} — ${d6}`;
+            document.getElementById('ledD7Info').textContent = `Amarillo · ${forecast ? 'Intermitente' : state.d7 ? 'Encendido' : 'Apagado'} — ${d7}`;
         }
 
         function errorLed() {
+            document.getElementById('ledD6Info').textContent = 'Rojo · Sin confirmar — Sin conexión';
+            document.getElementById('ledD7Info').textContent = 'Amarillo · Sin confirmar — Sin conexión';
             document.getElementById('ledError').textContent = 'Sin confirmación. Reintentá.';
             document.getElementById('ledSwitch').disabled = true;
             document.getElementById('ledAuto').disabled = true;
@@ -2490,8 +2605,8 @@ void loop() {
                     return r.json();
                 })
                 .then(d => {
-                    document.getElementById('temp').textContent = d.temp.toFixed(1);
-                    document.getElementById('hum').textContent = d.hum.toFixed(0);
+                    document.getElementById('temp').textContent = Number.isFinite(d.tempAvg) ? d.tempAvg.toFixed(1) : '--.-';
+                    document.getElementById('hum').textContent = Number.isFinite(d.humAvg) ? d.humAvg.toFixed(0) : '--.-';
                     document.getElementById('tmin').textContent = d.tmin.toFixed(1);
                     document.getElementById('tmax').textContent = d.tmax.toFixed(1);
                     document.getElementById('hmin').textContent = d.hmin.toFixed(0);
@@ -2505,6 +2620,7 @@ void loop() {
                     if (!ledPending && ledVersion === ledGeneration) {
                         try {
                             mostrarLed(d.led);
+                            mostrarContextoLed(d.led, d.ledContext, d.weather);
                             document.getElementById('ledError').textContent = '';
                         } catch (error) { errorLed(); }
                     }

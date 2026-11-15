@@ -102,7 +102,7 @@ void manual(bool on) {
 int main() {
   ledApi.begin();
   check(!ledApi.manual() && d6 == 0 && d7 == 0 && stopped(), "arranque automatico");
-  check(BRILLO_LLUVIA == 15 && BRILLO_LLUVIA_MANUAL == 64, "PWM automatico y manual");
+  check(BRILLO_LLUVIA == 64 && BRILLO_LLUVIA_MANUAL == 64, "PWM automatico y manual");
   check(RAIN_BLINK_INTERVAL == 500 && RAIN_BURST_DURATION == 60000 &&
         RAIN_BURST_PERIOD == 300000, "tiempos originales");
   lluviaPronosticoApi = true; ticks = 1000; actualizarPatronLluvia();
@@ -110,7 +110,7 @@ int main() {
   check(rainBlinkTicker.interval == 500 && rainWindowEndTicker.interval == 60000 &&
         rainBurstTicker.interval == 300000, "Ticker configurados");
   rainBlinkTicker.fire();
-  check(d7 == 15 && rainLedState, "parpadeo ON");
+  check(d7 == 64 && rainLedState, "parpadeo ON");
   rainBlinkTicker.fire();
   check(d7 == 0 && !rainLedState, "parpadeo OFF");
   auto oldBlink = rainBlinkTicker.callback;
@@ -130,7 +130,7 @@ int main() {
   ledApi.weather(40); actualizarPatronLluvia();
   check(writes.size() == count && d6 == LOW && d7 == 0, "OFF no reactivado por clima/Ticker");
   automatic();
-  check(!ledApi.manual() && d6 == HIGH && d7 == 15 && stopped(), "lluvia actual fija restaurada");
+  check(!ledApi.manual() && d6 == HIGH && d7 == 64 && stopped(), "lluvia actual fija restaurada");
   Output snapshot; ledApi.printState(snapshot);
   check(snapshot.text == "{\"mode\":\"auto\",\"on\":true,\"d6\":true,\"d7\":true}", "estado ambos ON");
   manual(true);
@@ -145,14 +145,14 @@ int main() {
   automatic();
   check(rainBlinkTicker.attachments == attachments, "automatico repetido no reinicia");
   ticks += 500; rainBlinkTicker.fire();
-  check(d7 == 15, "parpadeo restaurado");
+  check(d7 == 64, "parpadeo restaurado");
   ticks = lastRainBurst + 60000; rainWindowEndTicker.fire();
   check(d7 == 0 && !rainWindowActive && !rainBlinkTicker.callback && rainBurstTicker.callback,
         "fin de ventana mantiene repeticion");
   ticks = lastRainBurst + 300000; rainBurstTicker.fire();
   check(rainWindowActive && rainBlinkTicker.callback && rainWindowEndTicker.callback, "siguiente rafaga");
   lluviaApi = true; actualizarPatronLluvia();
-  check(d7 == 15 && stopped(), "actual tiene prioridad sobre pronostico");
+  check(d7 == 64 && stopped(), "actual tiene prioridad sobre pronostico");
   lluviaApi = lluviaPronosticoApi = false; actualizarPatronLluvia();
   check(d7 == 0 && stopped(), "fin de lluvia");
   ledApi.weather(34.9f); check(d6 == LOW, "D6 umbral inferior");

@@ -19,10 +19,11 @@ const path = require('node:path');
     };
     const stamp = '18/10/2026 05:10:00';
     const payload = () => ({
-        temp: state.temp, hum: state.hum, tmin: 24.1, tmax: 28.4, hmin: 48, hmax: 60,
+        temp: state.temp, hum: state.hum, tempAvg: state.tempAvg === undefined ? state.temp : state.tempAvg, humAvg: state.humAvg === undefined ? state.hum : state.humAvg, tmin: 24.1, tmax: 28.4, hmin: 48, hmax: 60,
         time: '18/10/2026 05:12:00', hcount: 3, histT: [26.2, 26.6, 26.8], histH: [51, 52, 52],
         moonIcon: '🌓', moonName: 'Cuarto creciente', nextNewMoon: '09/11/2026', nextFullMoon: '26/10/2026',
-        weather: state.weather, led: state.led, clients: state.clients
+        weather: state.weather, led: state.led, clients: state.clients,
+        ledContext: state.ledContext || { d6: 'unavailable', d7: 'unavailable', criterion: 'none', window: false, precip: null, code: null, threshold: 35 }
     });
     const server = http.createServer((req, res) => {
         if (req.url === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html); }
@@ -335,6 +336,74 @@ const path = require('node:path');
         assert.deepEqual(await page.evaluate(() => tempHourChart.data.datasets[0].data.map(p => p.y)), [26.2, 26.6, 26.8]);
         assert.deepEqual(await page.evaluate(() => humHourChart.data.datasets[0].data.map(p => p.y)), [51, 52, 52]);
         assert.match(html, /setInterval\(actualizarDatos, 2000\)/);
+        state.tempAvg = 22.5; state.humAvg = 47;
+        state.temp = 26.8; state.hum = 52;
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('temp').textContent === '22.5');
+        assert.equal(await page.locator('#hum').textContent(), '47');
+        assert.equal(await page.evaluate(() => tempChart.data.datasets[0].data.at(-1)), 26.8);
+        assert.equal(await page.evaluate(() => humChart.data.datasets[0].data.at(-1)), 52);
+        state.tempAvg = null; state.humAvg = null;
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('temp').textContent === '--.-');
+        assert.equal(await page.locator('#hum').textContent(), '--.-');
+        delete state.tempAvg; delete state.humAvg;
+
+        // Explicaciones suministradas por el firmware: no inferir lluvia en el navegador.
+        const contextCheck = async (led, context, weather = {valid:true,temp:35,hum:64,updated:stamp,stale:false}) => {
+            state.led = led; state.ledContext = context; state.weather = weather;
+            await page.evaluate(() => actualizarDatos());
+            await page.waitForFunction(expected => document.getElementById('ledD7Info').textContent === expected,
+                led.mode === 'manual' ? `Amarillo · ${led.d7 ? 'Encendido' : 'Apagado'} — Control manual` :
+                !weather.valid ? 'Amarillo · Apagado — Sin datos meteorológicos' :
+                weather.stale ? 'Amarillo · Apagado — Datos meteorológicos antiguos' :
+                context.d7 === 'rain' ? 'Amarillo · Encendido — Lluvia detectada (0 mm)' :
+                context.d7 === 'forecast' ? `Amarillo · Intermitente — ${context.window ? 'Pronóstico de lluvia' : 'Pronóstico (pausa)'}` :
+                'Amarillo · Apagado — Sin lluvia detectada');
+        };
+        const rainContext = {d6:'hot',d7:'rain',criterion:'condition',window:false,precip:0,code:1153,threshold:35};
+        await contextCheck(ledState('auto', true, true), rainContext);
+        assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Encendido — Temperatura ≥ 35 °C');
+        assert.equal(await page.locator('#ledD6Info').evaluate(el => getComputedStyle(el, '::before').backgroundColor), 'rgb(230, 90, 90)');
+        assert.equal(await page.locator('#ledD7Info').evaluate(el => getComputedStyle(el, '::before').backgroundColor), 'rgb(232, 196, 90)');
+        assert.equal(await page.locator('.led-context').locator('span').count(), 2);
+        const localCard = page.locator('[aria-labelledby="localTitle"]');
+        const weatherCard = page.locator('[aria-labelledby="weatherTitle"]');
+        assert.equal(await localCard.locator('.led-context').count(), 0);
+        assert.equal(await weatherCard.locator('.led-context').count(), 1);
+        for (const id of ['ledD6Info', 'ledD7Info']) {
+            assert.equal(await page.locator(`#${id}`).count(), 1);
+            assert.equal(await weatherCard.locator(`#${id}`).count(), 1);
+        }
+        assert.equal(await localCard.locator('#ledSwitch').count(), 1);
+        assert.equal(await localCard.locator('#ledAuto').count(), 1);
+        assert.equal(await localCard.locator('.card-subtitle').textContent(), 'Promedio 3 min');
+        assert.equal(await page.locator('.led-context p, .led-context small, .led-context br').count(), 0);
+        assert.doesNotMatch(await page.locator('.led-context').textContent(), /Código|Umbral|Última consulta|1153/);
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:true});
+        assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Apagado — Temperatura menor a 35 °C');
+        assert.match(await page.locator('#ledD7Info').textContent(), /Amarillo · Intermitente — Pronóstico de lluvia/);
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:false});
+        assert.match(await page.locator('#ledD7Info').textContent(), /Amarillo · Intermitente — Pronóstico \(pausa\)/);
+        for (const threshold of [30, 35.5]) for (const hot of [false, true]) {
+            await contextCheck(ledState('auto', hot, false),
+                {...rainContext, d6:hot ? 'hot' : 'normal', d7:'dry', threshold},
+                {valid:true,temp:hot ? 40 : 23,hum:64,updated:stamp,stale:false});
+            await page.waitForFunction(expected => document.getElementById('ledD6Info').textContent === expected,
+                `Rojo · ${hot ? 'Encendido' : 'Apagado'} — Temperatura ${hot ? '≥' : 'menor a'} ${String(threshold).replace('.', ',')} °C`);
+        }
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'dry'}, {...state.weather,stale:true});
+        assert.match(await page.locator('#ledD6Info').textContent(), /Datos meteorológicos antiguos/);
+        assert.doesNotMatch(await page.locator('.led-context').textContent(), /18\/10\/2026/);
+        for (const on of [true, false]) {
+            await contextCheck(ledState('manual', on), {...rainContext,d6:'manual',d7:'manual'});
+            assert.equal(await page.locator('#ledD6Info').textContent(), `Rojo · ${on ? 'Encendido' : 'Apagado'} — Control manual`);
+            assert.equal(await page.locator('#ledD7Info').textContent(), `Amarillo · ${on ? 'Encendido' : 'Apagado'} — Control manual`);
+        }
+        await contextCheck(ledState('auto', false, false), {d6:'unavailable',d7:'unavailable'}, {valid:false,temp:null,hum:null,updated:null,stale:false});
+        assert.match(await page.locator('#ledD6Info').textContent(), /Sin datos/);
+        await contextCheck(ledState('auto', true, true), rainContext);
+        assert.doesNotMatch(await page.locator('.led-context').textContent(), /antiguos|Sin datos/);
 
         const layouts = [];
         await page.mouse.move(0, 0);
@@ -362,7 +431,7 @@ const path = require('node:path');
         }));
         assert.notDeepEqual(clearHover, clearBase);
         await page.mouse.move(0, 0);
-        for (const width of [1280, 768, 680, 390, 320]) {
+        for (const width of [1280, 768, 680, 430, 390, 360, 320]) {
             await page.setViewportSize({ width, height: 900 });
             await page.waitForTimeout(300); // Permitir el resize de Chart.js y las fuentes.
             const layout = await page.evaluate(() => {
@@ -377,6 +446,101 @@ const path = require('node:path');
                     clear: document.getElementById('btnClear').getBoundingClientRect().toJSON() };
             });
             assert.ok(layout.scroll <= width, `overflow horizontal a ${width}px`);
+            // Comparar con el espaciado previo sin modificar la pagina del firmware.
+            const spacing = await page.evaluate(() => {
+                const measure = () => [...document.querySelectorAll('.environment-card')].map(card => {
+                    const box = card.getBoundingClientRect();
+                    const top = el => el.getBoundingClientRect().top - box.top;
+                    const details = card.querySelector('.card-details');
+                    return { height: box.height, header: top(card.querySelector('.card-heading')),
+                        leds: card.querySelector('.led-context') ? top(card.querySelector('.led-context')) : null,
+                        titles: [...card.querySelectorAll('.metric-grid .section-title')].map(top),
+                        readings: [...card.querySelectorAll('.reading')].map(top),
+                        divider: top(details) + parseFloat(getComputedStyle(details).paddingTop),
+                        lower: [...details.children].map(top),
+                        gap: top(details) + parseFloat(getComputedStyle(details).paddingTop) -
+                            (card.querySelector('.metric-grid').getBoundingClientRect().bottom - box.top) };
+                });
+                const after = measure();
+                const baseline = document.createElement('style');
+                baseline.textContent = '.environment-card .metric-grid { padding-top: 0 !important; }' +
+                    '.environment-card .card-details { padding-top: 20px !important; }';
+                document.head.appendChild(baseline);
+                const before = measure();
+                baseline.remove();
+                return { before, after };
+            });
+            const expectedShift = width > 680 ? 12 : 0;
+            spacing.after.forEach((card, index) => {
+                const before = spacing.before[index];
+                for (const key of ['height', 'header', 'divider', 'leds']) {
+                    assert.ok(Math.abs(card[key] - before[key]) < 0.1, `${key} conservado a ${width}px`);
+                }
+                card.lower.forEach((top, i) => assert.ok(Math.abs(top - before.lower[i]) < 0.1));
+                for (const key of ['titles', 'readings']) card[key].forEach((top, i) =>
+                    assert.ok(Math.abs(top - before[key][i] - expectedShift) < 0.1,
+                        `${key} desplazado ${expectedShift}px a ${width}px`));
+                assert.ok(card.gap >= 8, `separacion de la divisoria a ${width}px`);
+            });
+            for (const key of ['titles', 'readings']) {
+                spacing.after[0][key].forEach((top, i) => assert.ok(
+                    Math.abs(top - spacing.after[1][key][i]) <= 1,
+                    `${key} alineado respecto del borde de cada tarjeta a ${width}px`));
+            }
+            layout.spacing = spacing;
+            const weatherHeading = await weatherCard.evaluate(card => {
+                const heading = card.querySelector('.card-heading').getBoundingClientRect();
+                const title = card.querySelector('.card-title-group').getBoundingClientRect();
+                const badge = card.querySelector('.weather-status');
+                const rect = badge.getBoundingClientRect();
+                return { heading: heading.toJSON(), title: title.toJSON(), badge: rect.toJSON(),
+                    fits: badge.scrollWidth <= badge.clientWidth && badge.scrollHeight <= badge.clientHeight };
+            });
+            assert.ok(weatherHeading.badge.left >= weatherHeading.title.right,
+                `estado meteorologico a la derecha sin solapar el titulo a ${width}px`);
+            assert.ok(Math.abs(weatherHeading.badge.right - weatherHeading.heading.right) < 1,
+                `estado meteorologico alineado al borde derecho a ${width}px`);
+            assert.ok(weatherHeading.badge.top < weatherHeading.title.bottom && weatherHeading.fits,
+                `estado meteorologico en la misma fila y texto completo a ${width}px`);
+            if (width <= 680) assert.ok(Math.abs(weatherHeading.badge.top - weatherHeading.heading.top) < 1,
+                `estado meteorologico en la esquina superior a ${width}px`);
+            const compact = await page.evaluate(() => {
+                const checks = [];
+                for (const stale of [false, true]) for (const window of [false, true]) for (const hot of [false, true]) {
+                    mostrarContextoLed({mode:'auto',d6:hot,d7:false},
+                        {d6:hot ? 'hot' : 'normal',d7:'forecast',window,threshold:35}, {valid:true,temp:hot ? 36.2 : 23,stale});
+                    const box = document.querySelector('.led-context');
+                    checks.push(box.getBoundingClientRect().height <= 32 &&
+                        [...box.children].every(line => line.scrollWidth <= line.clientWidth));
+                }
+                mostrarContextoLed({mode:'auto',d6:true,d7:true},
+                    {d6:'hot',d7:'rain',precip:0.4,threshold:35}, {valid:true,temp:36.2,stale:false});
+                checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Encendido — Lluvia detectada (0,4 mm)');
+                return checks.every(Boolean);
+            });
+            assert.ok(compact, `dos lineas completas y compactas a ${width}px`);
+            const indicatorLayout = await weatherCard.evaluate(card => {
+                const rect = selector => card.querySelector(selector).getBoundingClientRect().toJSON();
+                return { heading: rect('.card-heading'), metrics: rect('.metric-grid'), indicators: rect('.led-context'),
+                    details: rect('.card-details'), card: card.getBoundingClientRect().toJSON() };
+            });
+            const headingGap = indicatorLayout.indicators.top - indicatorLayout.heading.bottom;
+            const metricsGap = indicatorLayout.metrics.top - indicatorLayout.indicators.bottom;
+            const expectedHeadingGap = width > 680 ? 24 : 12;
+            const expectedMetricsGap = width > 680 ? 8 : 12;
+            assert.ok(Math.abs(headingGap - expectedHeadingGap) <= 1,
+                `indicadores debajo del encabezado con separacion compacta a ${width}px`);
+            assert.ok(width > 680 ? Math.abs(metricsGap - expectedMetricsGap) <= 1 : metricsGap >= 12,
+                `indicadores antes de las mediciones con separacion compacta a ${width}px`);
+            if (width > 680) {
+                const localMetricsTop = await localCard.locator('.metric-grid').evaluate(el => el.getBoundingClientRect().top);
+                assert.ok(Math.abs(localMetricsTop - indicatorLayout.metrics.top) <= 2,
+                    `mediciones locales y exteriores alineadas a ${width}px`);
+            }
+            assert.ok(indicatorLayout.metrics.bottom <= indicatorLayout.details.top,
+                `mediciones sin solapar ubicacion ni ultima consulta a ${width}px`);
+            assert.ok(indicatorLayout.details.bottom <= indicatorLayout.card.bottom,
+                `informacion inferior dentro de la tarjeta a ${width}px`);
             const ledLayout = await page.evaluate(() => {
                 const a = document.querySelector('.local-heading .card-title-group').getBoundingClientRect();
                 const b = document.querySelector('.led-control').getBoundingClientRect();
@@ -389,12 +553,19 @@ const path = require('node:path');
             if (width > 680) {
                 assert.ok(Math.abs(layout.cards[0].top - layout.cards[1].top) < 1);
                 assert.ok(Math.abs(layout.cards[0].height - layout.cards[1].height) < 1);
-            } else assert.ok(layout.cards[1].top >= layout.cards[0].bottom);
+            } else {
+                assert.ok(layout.cards[1].top >= layout.cards[0].bottom);
+                assert.ok(Math.abs(layout.cards[0].height - layout.cards[1].height) < 1,
+                    `tarjetas moviles de igual altura a ${width}px`);
+                assert.ok(Math.abs(spacing.after[0].gap - spacing.after[1].gap) < 1,
+                    `separacion equilibrada hasta las divisorias a ${width}px`);
+            }
             assert.ok(layout.moon.top >= Math.max(...layout.cards.map(c => c.bottom)));
             assert.ok(layout.charts.top >= layout.moon.bottom);
             assert.ok(layout.clear.width >= 44 && layout.clear.height >= 44);
             assert.ok(layout.canvases.every(c => c.canvas >= c.container * 0.9), `graficos pequenos a ${width}px`);
             layouts.push(layout);
+            await weatherCard.screenshot({ path: path.join(output, `weather-${width}.png`) });
             if (width === 1280) {
                 await page.screenshot({ path: path.join(output, 'desktop.png'), fullPage: true });
                 await page.screenshot({ path: path.join(output, 'desktop-top.png'), clip: { x: 0, y: 0, width: 1280, height: 680 } });
@@ -426,7 +597,7 @@ const path = require('node:path');
         assert.deepEqual(errors, []);
         assert.equal(requests.filter(url => /api\.(weatherapi|telegram)\./.test(url)).length, 0);
         fs.writeFileSync(path.join(output, 'layout-results.json'), JSON.stringify(layouts, null, 2));
-        console.log('PASS: LED manual/auto, confirmaciones, errores HTTP/red y sincronizacion; escalones sin EWMA, historicos y polling 2 s; estados meteorologicos, luna, 4 graficos, CSV y 5 anchos sin overflow.');
+        console.log('PASS: LED manual/auto, confirmaciones, errores HTTP/red y sincronizacion; escalones sin EWMA, historicos y polling 2 s; estados meteorologicos, luna, 4 graficos, CSV y 7 anchos sin overflow.');
         console.log('Capturas y resultados:', output);
     } finally {
         if (browser) await browser.close();

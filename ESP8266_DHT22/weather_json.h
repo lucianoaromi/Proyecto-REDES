@@ -12,6 +12,7 @@
 struct WeatherReadings {
   float temperature;
   float currentPrecip;
+  int conditionCode;
   int willRain;
   int rainChance;
   float dailyPrecip;
@@ -19,7 +20,7 @@ struct WeatherReadings {
 };
 
 // Capacidad fija: no depende del largo del pronostico horario descartado.
-constexpr size_t WEATHER_FILTER_CAPACITY = JSON_OBJECT_SIZE(2) + JSON_OBJECT_SIZE(3) +
+constexpr size_t WEATHER_FILTER_CAPACITY = JSON_OBJECT_SIZE(2) + JSON_OBJECT_SIZE(4) + JSON_OBJECT_SIZE(1) +
     JSON_OBJECT_SIZE(1) + JSON_ARRAY_SIZE(1) + JSON_OBJECT_SIZE(1) + JSON_OBJECT_SIZE(3);
 constexpr size_t WEATHER_JSON_CAPACITY = WEATHER_FILTER_CAPACITY + 256;
 
@@ -30,6 +31,7 @@ WeatherJsonStatus parseWeatherJson(Input &input, WeatherReadings &output) {
   StaticJsonDocument<WEATHER_FILTER_CAPACITY> filter;
   filter["current"]["temp_c"] = true;
   filter["current"]["precip_mm"] = true;
+  filter["current"]["condition"]["code"] = true;
   filter["current"]["humidity"] = true;
   filter["forecast"]["forecastday"][0]["day"]["daily_will_it_rain"] = true;
   filter["forecast"]["forecastday"][0]["day"]["daily_chance_of_rain"] = true;
@@ -46,6 +48,7 @@ WeatherJsonStatus parseWeatherJson(Input &input, WeatherReadings &output) {
   JsonObjectConst day = document["forecast"]["forecastday"][0]["day"];
   // is<T>() rechaza tambien campos ausentes, null, booleanos y cadenas numericas.
   if (!current["temp_c"].is<float>() || !current["precip_mm"].is<float>() ||
+      !current["condition"]["code"].is<int>() ||
       !day["daily_will_it_rain"].is<int>() || !day["daily_chance_of_rain"].is<int>() ||
       !day["totalprecip_mm"].is<float>() || !current["humidity"].is<int>()) {
     return WeatherJsonStatus::InvalidFields;
@@ -53,11 +56,13 @@ WeatherJsonStatus parseWeatherJson(Input &input, WeatherReadings &output) {
 
   WeatherReadings candidate = {
     current["temp_c"].as<float>(), current["precip_mm"].as<float>(),
+    current["condition"]["code"].as<int>(),
     day["daily_will_it_rain"].as<int>(), day["daily_chance_of_rain"].as<int>(),
     day["totalprecip_mm"].as<float>(), current["humidity"].as<int>()
   };
   if (!isfinite(candidate.temperature) || !isfinite(candidate.currentPrecip) ||
       !isfinite(candidate.dailyPrecip) || candidate.currentPrecip < 0 || candidate.dailyPrecip < 0 ||
+      candidate.conditionCode <= 0 ||
       (candidate.willRain != 0 && candidate.willRain != 1) ||
       candidate.rainChance < 0 || candidate.rainChance > 100 ||
       candidate.humidity < 0 || candidate.humidity > 100) {

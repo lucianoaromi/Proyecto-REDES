@@ -41,6 +41,9 @@ int main() {
   led.begin();
   check(state(led) == "{\"mode\":\"auto\",\"on\":false,\"d6\":false,\"d7\":false}");
   check(writes.back() == LOW);
+  check(LedApiControl::TEMPERATURE_THRESHOLD_C == 35.0f);
+  led.weather(LedApiControl::TEMPERATURE_THRESHOLD_C - 0.1f); check(writes.back() == LOW);
+  led.weather(LedApiControl::TEMPERATURE_THRESHOLD_C); check(writes.back() == HIGH);
   led.weather(34.9f); check(writes.back() == LOW);
   led.weather(35); check(writes.back() == HIGH);
   request(led, "GET /led HTTP/1.1", 200);

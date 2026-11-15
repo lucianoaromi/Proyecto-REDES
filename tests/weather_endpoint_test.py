@@ -33,9 +33,18 @@ prefix = r'''
 void digitalWrite(unsigned char, int) {}
 #include "led_api_control.h"
 #include "http_active_clients.h"
+#include "rain_detection.h"
+#include "local_average.h"
+LocalAverage localAverage;
+float precipApi = NAN;
+int conditionCodeApi = 0;
+RainCriterion rainCriterionApi = RainCriterion::None;
+bool lluviaApi = false, lluviaPronosticoApi = false, rainWindowActive = false;
+const bool MODO_PRUEBA_LLUVIA = false;
+bool d7 = false;
 HttpActiveClients httpClients;
-void rainMode(bool, bool) {}
-bool rainState() { return false; }
+void rainMode(bool manual, bool on) { d7 = manual && on; }
+bool rainState() { return d7; }
 LedApiControl ledApi(12, rainMode, rainState);
 using String = std::string;
 uint32_t remoteAddress = 0x0100007f;
@@ -77,6 +86,7 @@ void emit() {
 }
 int main() {
   emit();
+  localAverage.add(1000, 25, 45);
   tempApi = 32.4f; humApi = 64; weatherLastSuccessTime = 1792311000;
   ticks = 1000; weatherLastSuccessMillis = ticks; weatherLastAttemptOk = true; emit();
   ticks = 11000; interfaceTime = "18/10/2026 05:13:00"; emit();
@@ -89,6 +99,18 @@ int main() {
   remoteAddress = 2; ticks = 100; emit();
   remoteAddress = 1; ticks = 200; emit();
   ticks = 30100; emit();
+  tempApi = 35; precipApi = 0.1f; conditionCodeApi = 1183;
+  rainCriterionApi = RainCriterion::Measured; lluviaApi = true; d7 = true;
+  ledApi.weather(tempApi); emit();
+  tempApi = 34.9f; ledApi.weather(tempApi); lluviaApi = false;
+  lluviaPronosticoApi = true; rainWindowActive = true; d7 = false; emit();
+  rainWindowActive = false; emit();
+  Print reply; ledApi.handleRequest("PUT /led?mode=manual&on=1 HTTP/1.1", reply); emit();
+  ledApi.handleRequest("PUT /led?mode=manual&on=0 HTTP/1.1", reply); emit();
+  ledApi.handleRequest("PUT /led?mode=auto HTTP/1.1", reply); emit();
+  lluviaPronosticoApi = false; emit();
+  weatherLastAttemptOk = false; emit();
+  weatherLastAttemptOk = true; weatherLastSuccessMillis = ticks; emit();
 }
 '''
 cpp = args.output / "endpoint_under_test.cpp"
@@ -115,15 +137,17 @@ if args.wasi:
 else:
     result = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", check=True)
 rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-assert len(rows) == 12
+assert len(rows) == 21
 legacy = {"temp", "hum", "tmin", "tmax", "hmin", "hmax", "time", "hcount", "moonIcon", "moonName", "nextNewMoon", "nextFullMoon", "histT", "histH"}
 for row in rows[:8]:
-    assert set(row) == legacy | {"weather", "led", "clients"}
+    assert set(row) == legacy | {"weather", "led", "clients", "ledContext", "tempAvg", "humAvg"}
     assert row["clients"] == {"active": 1, "limited": False}
     assert row["led"] == {"mode": "auto", "on": False, "d6": False, "d7": False}
     assert row["temp"] == 26.8 and row["hum"] == 52 and row["histT"] == [26.2, 26.6, 26.8]
     assert row["hcount"] == 3 and row["moonName"] == "Cuarto creciente"
 assert rows[0]["weather"] == {"valid": False, "temp": None, "hum": None, "updated": None, "stale": False}
+assert rows[0]["tempAvg"] is None and rows[0]["humAvg"] is None
+assert rows[1]["tempAvg"] == 25 and rows[1]["humAvg"] == 45
 weather = rows[1]["weather"]
 assert weather["valid"] and weather["temp"] == 32.4 and weather["hum"] == 64 and not weather["stale"]
 assert weather["updated"] and rows[2]["weather"] == weather and rows[2]["time"] != rows[1]["time"]
@@ -132,7 +156,21 @@ for index in (3, 4):
 assert rows[5]["weather"]["temp"] == 0 and rows[5]["weather"]["hum"] == 0
 assert rows[6]["weather"]["temp"] == -5.2 and rows[6]["weather"]["hum"] == 100
 assert not rows[7]["weather"]["stale"]
-assert [row["clients"]["active"] for row in rows[8:]] == [1, 2, 2, 1]
+assert [row["clients"]["active"] for row in rows[8:12]] == [1, 2, 2, 1]
 assert all(not row["clients"]["limited"] for row in rows[8:])
 (args.output / "endpoint-results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-print("PASS: 12 respuestas del endpoint C++ real (IPv4 unicas y expiracion incluidos): compatibilidad, null, ceros, humedad, fecha fija, fallo, antiguedad y millis().")
+assert rows[0]["ledContext"]["d6"] == rows[0]["ledContext"]["d7"] == "unavailable"
+assert rows[0]["ledContext"]["precip"] is None and rows[0]["ledContext"]["code"] is None
+assert rows[12]["ledContext"] == {"d6":"hot", "d7":"rain", "criterion":"precip", "window":False, "precip":0.1, "code":1183, "threshold":35}
+assert rows[12]["led"]["d6"] and rows[12]["led"]["d7"]
+assert rows[13]["ledContext"]["d6"] == "normal" and not rows[13]["led"]["d6"]
+for index in (13, 14, 17):
+    assert rows[index]["ledContext"]["d7"] == "forecast" and not rows[index]["led"]["d7"]
+assert rows[13]["ledContext"]["window"] and not rows[14]["ledContext"]["window"]
+for index in (15, 16):
+    assert rows[index]["ledContext"]["d6"] == rows[index]["ledContext"]["d7"] == "manual"
+assert rows[15]["led"]["on"] and not rows[16]["led"]["on"]
+assert rows[18]["ledContext"]["d7"] == "dry"
+assert rows[19]["weather"]["stale"] and not rows[20]["weather"]["stale"]
+assert rows[19]["weather"]["updated"] == rows[20]["weather"]["updated"]
+print("PASS: 21 respuestas /data: compatibilidad, contexto D6/D7, ciclos, manual, datos ausentes/anteriores y recuperacion.")

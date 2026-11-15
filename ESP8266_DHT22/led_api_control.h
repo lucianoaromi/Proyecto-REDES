@@ -6,10 +6,13 @@
 // Estado exclusivamente en RAM. El adaptador de lluvia controla D7 y sus Ticker.
 class LedApiControl {
  public:
+  static constexpr float TEMPERATURE_THRESHOLD_C = 35.0f;
+
   LedApiControl(unsigned char pin, void (*rainMode)(bool, bool), bool (*rainState)())
       : pin_(pin), rainMode_(rainMode), rainState_(rainState) {}
 
   bool manual() const { return manual_; }
+  bool automaticOn() const { return automaticOn_; }
 
   void begin() {
     manual_ = false;
@@ -19,7 +22,7 @@ class LedApiControl {
   }
 
   void weather(float temperature) {
-    automaticOn_ = !isnan(temperature) && temperature >= 35.0f;
+    automaticOn_ = !isnan(temperature) && temperature >= TEMPERATURE_THRESHOLD_C;
     if (!manual_) write(automaticOn_);
   }
 

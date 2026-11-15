@@ -27,6 +27,8 @@ prefix = r'''
 #include <string>
 #include <vector>
 using std::isnan;
+#include "local_average.h"
+LocalAverage localAverage;
 struct String : std::string {
   using std::string::string;
   using std::string::operator=;
@@ -57,6 +59,7 @@ bool near(float a, float b) { return std::fabs(a-b) < 0.001f; }
 '''
 suffix = r'''
 void reset() {
+  localAverage = LocalAverage{};
   ticks = lastRead = lastHistMinute = lastCsvSave = lastAlert = 0;
   TEMPERATURA = HUMEDAD = 0;
   tempFiltrada = humFiltrada = NAN;
@@ -138,9 +141,9 @@ binary = args.output / "dht_test.exe"
 if Path(args.compiler).stem.lower() == "cl":
     # El firmware usa literales double en operaciones float; tolerar esos avisos MSVC.
     cmd = [args.compiler, "/nologo", "/std:c++17", "/EHsc", "/W4", "/WX", "/utf-8",
-           "/wd4244", "/wd4305",
+           "/wd4244", "/wd4305", "/I" + str(root / "ESP8266_DHT22"),
            str(cpp), "/Fo:" + str(args.output / "dht_test.obj"), "/Fe:" + str(binary)]
 else:
-    cmd = [args.compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(binary)]
+    cmd = [args.compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(root / "ESP8266_DHT22"), str(cpp), "-o", str(binary)]
 subprocess.run(cmd, check=True)
 subprocess.run([str(binary)], check=True)
