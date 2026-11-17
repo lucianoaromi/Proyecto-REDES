@@ -23,6 +23,8 @@ constants = "\n".join(re.search(r"^const [^\n]*\b" + name + r"\s*=[^;]*;", sourc
                       for name in ["BRILLO_LLUVIA", "BRILLO_LLUVIA_MANUAL", "RAIN_BLINK_INTERVAL",
                                    "RAIN_BURST_DURATION", "RAIN_BURST_PERIOD", "MODO_PRUEBA_LLUVIA"])
 globals_cpp = source[source.index("bool  lluviaApi"):source.index("unsigned long lastWeatherCheck")]
+current_rain = source.split("  const RainCriterion criterioActual = ", 1)[1].split("  pronosticoApi =", 1)[0]
+current_rain = "  const RainCriterion criterioActual = " + current_rain
 prefix = r'''
 #include <cstdint>
 #include <cstdlib>
@@ -69,6 +71,11 @@ struct Ticker {
   }
 };
 #include "led_api_control.h"
+#include "rain_detection.h"
+float precipApi = 0;
+int conditionCodeApi = 0;
+RainCriterion rainCriterionApi = RainCriterion::None;
+struct CurrentReadings { float currentPrecip; int conditionCode; };
 void cambiarControlLluvia(bool, bool);
 bool estadoLedLluvia();
 LedApiControl ledApi(LED_API, cambiarControlLluvia, estadoLedLluvia);
@@ -160,13 +167,43 @@ int main() {
   manual(true);
   ledApi.begin();
   check(!ledApi.manual() && d6 == LOW && d7 == 0 && stopped(), "reinicio borra modo manual");
+  struct RainCase { float precip; int code; bool confirmed; };
+  const RainCase cases[] = {{0.02f,1183,false}, {0.08f,1183,false}, {0.09f,1183,false},
+      {0.10f,1183,true}, {0.15f,1189,true}, {0.15f,1087,false},
+      {0.09f,1000,false}, {0,1183,false}, {0.05f,1195,false}, {0.10f,1087,false}};
+  for (const auto &test : cases) {
+    applyCurrent({test.precip, test.code});
+    lluviaPronosticoApi = false;
+    actualizarPatronLluvia();
+    check(lluviaApi == test.confirmed && d7 == (test.confirmed ? 64 : 0) && stopped(),
+        "criterio combinado controla GPIO fijo");
+    lluviaPronosticoApi = true;
+    actualizarPatronLluvia();
+    check(test.confirmed ? stopped() && d7 == 64 : rainPatternEnabled && rainWindowActive,
+        "pronostico independiente y prioridad de lluvia actual");
+    if (!test.confirmed) {
+      rainBlinkTicker.fire();
+      check(d7 == 64, "pronostico parpadea pese a lluvia actual sin confirmar");
+    }
+    manual(false);
+    applyCurrent({0.15f, 1183});
+    actualizarPatronLluvia();
+    check(d7 == 0 && stopped(), "manual OFF domina lluvia confirmada");
+    manual(true);
+    applyCurrent({0.15f, 1087});
+    actualizarPatronLluvia();
+    check(d7 == 64 && stopped(), "manual ON domina criterio no confirmado");
+    automatic();
+    check(!lluviaApi && rainPatternEnabled, "retorno automatico recupera pronostico");
+  }
   std::cout << "PASS: " << checks << " comprobaciones D6/D7, PWM y callbacks Ticker reales.\n";
 }
 '''
 args.output.mkdir(parents=True, exist_ok=True)
 cpp = args.output / "rain_led_under_test.cpp"
 cpp.write_text(prefix + constants + "\n" + globals_cpp + "\n" +
-               "\n".join(function(name) for name in names) + suffix, encoding="utf-8")
+               "\n".join(function(name) for name in names) +
+               "\nvoid applyCurrent(CurrentReadings readings) {\n" + current_rain + "}\n" + suffix, encoding="utf-8")
 binary = args.output / "rain_led_test.exe"
 include = str(root / "ESP8266_DHT22")
 if Path(args.compiler).stem.lower() == "cl":

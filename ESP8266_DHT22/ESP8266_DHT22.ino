@@ -147,8 +147,11 @@ float precipApi = NAN;
 int conditionCodeApi = 0;
 RainCriterion rainCriterionApi = RainCriterion::None;
 time_t weatherLastSuccessTime = 0;
+uint32_t weatherObservedAt = 0;
 unsigned long weatherLastSuccessMillis = 0;
 bool weatherLastAttemptOk = false;
+RainForecast pronosticoApi;
+RainForecastState estadoPronosticoApi = RainForecastState::Unavailable;
 bool  lluviaApi = false; // lluvia AHORA (estado actual)
 bool  lluviaPronosticoApi = false; // lluvia PRONOSTICADA (próximas horas)
 bool  rainWindowActive = false;     // indica si estamos dentro de la ráfaga de parpadeo
@@ -842,6 +845,18 @@ struct WeatherJsonClock {
   static void idle() { delay(1); }
 };
 
+uint32_t horaParaPronostico() {
+  return horaValidaParaTLS() ? static_cast<uint32_t>(time(nullptr)) : 0;
+}
+
+void actualizarPronosticoLluvia(unsigned long ahora) {
+  estadoPronosticoApi = RainForecastState::Unavailable;
+  if (weatherLastAttemptOk && ahora - weatherLastSuccessMillis < WEATHER_INTERVAL) {
+    estadoPronosticoApi = pronosticoApi.stateAt(horaParaPronostico());
+  }
+  lluviaPronosticoApi = estadoPronosticoApi == RainForecastState::Rain;
+}
+
 bool actualizarClimaApi() {
   weatherLastAttemptOk = false;
   DIAG_MEMORIA(ServicioDiag::WeatherAPI);
@@ -861,7 +876,7 @@ bool actualizarClimaApi() {
   url += WEATHER_API_KEY;
   url += "&q=";
   url += WEATHER_CITY;
-  url += "&lang=es&aqi=no&days=1";  // 1 día de pronóstico
+  url += "&lang=es&aqi=no&days=2&hour_fields=time_epoch,will_it_rain,chance_of_rain,precip_mm";
 
   Serial.println("[API] Consultando WeatherAPI (forecast + current)...");
 
@@ -906,8 +921,11 @@ bool actualizarClimaApi() {
 
   WeatherReadings readings;
   size_t bytesRead = 0;
+  // Reservar margen para la red mientras el documento JSON comparte el heap con TLS.
+  const bool espacioPronostico = ESP.getFreeHeap() >= WEATHER_JSON_CAPACITY + 2048 &&
+                                 ESP.getMaxFreeBlockSize() >= WEATHER_JSON_CAPACITY;
   WeatherJsonStatus status = readWeatherResponse<WiFiClient, WeatherJsonClock>(
-      *stream, http.getSize(), 3000, readings, bytesRead);
+      *stream, http.getSize(), 3000, readings, bytesRead, espacioPronostico ? horaParaPronostico() : 0);
   http.end();
   Serial.printf("[API] bytes procesados = %u\n", static_cast<unsigned>(bytesRead));
   if (status != WeatherJsonStatus::Ok) {
@@ -918,33 +936,35 @@ bool actualizarClimaApi() {
     return false;
   }
 
-  // Publicar el conjunto solo cuando el cuerpo completo y todos los campos son validos.
-  const int   UMBRAL_CHANCE_PRONOSTICO = 75;
-  const float UMBRAL_PRECIP_PRONOSTICO = 0.4f;
+  // Publicar current aunque falten horas válidas para el pronóstico.
   tempApi = readings.temperature;
   humApi = readings.humidity;
   weatherLastSuccessTime = time(nullptr);
+  weatherObservedAt = readings.observedAt;
   weatherLastSuccessMillis = millis();
   weatherLastAttemptOk = true;
   const RainCriterion criterioActual = currentRainCriterion(readings.currentPrecip, readings.conditionCode);
   precipApi = readings.currentPrecip;
   conditionCodeApi = readings.conditionCode;
   rainCriterionApi = criterioActual;
-  lluviaApi = criterioActual != RainCriterion::None;
-  lluviaPronosticoApi = readings.willRain == 1 &&
-      (readings.rainChance >= UMBRAL_CHANCE_PRONOSTICO ||
-       readings.dailyPrecip >= UMBRAL_PRECIP_PRONOSTICO);
+  lluviaApi = criterioActual == RainCriterion::Measured;
+  pronosticoApi = readings.forecast;
+  actualizarPronosticoLluvia(millis());
 
   Serial.printf("[API] Temp API = %.1f C\n", tempApi);
   Serial.printf("[API] Precip_mm (actual) = %.2f\n", readings.currentPrecip);
-  Serial.printf("[API] condition.code = %d | criterio actual = %s\n", readings.conditionCode,
-                criterioActual == RainCriterion::Measured ? "precipitacion positiva" :
-                criterioActual == RainCriterion::Condition ? "codigo lluvia presente" : "sin lluvia actual");
-  Serial.printf("[API] daily_will_it_rain = %d\n", readings.willRain);
-  Serial.printf("[API] daily_chance_of_rain = %d%%\n", readings.rainChance);
-  Serial.printf("[API] totalprecip_mm (dia) = %.2f\n", readings.dailyPrecip);
-  Serial.printf("[API] lluvia actual = %s | lluvia pronosticada = %s\n",
-                lluviaApi ? "SI" : "NO", lluviaPronosticoApi ? "SI" : "NO");
+  Serial.printf("[API] umbral cumplido = %s | codigo lluvia presente = %s\n",
+                readings.currentPrecip >= RAIN_THRESHOLD_MM ? "SI" : "NO",
+                isCurrentRainCode(readings.conditionCode) ? "SI" : "NO");
+  Serial.printf("[API] condition.code = %d | criterio actual = %s (umbral %.2f mm)\n", readings.conditionCode,
+                criterioActual == RainCriterion::Measured ? "precipitacion y codigo confirman lluvia" :
+                criterioActual == RainCriterion::Unconfirmed ? "precipitacion sin codigo de lluvia presente" :
+                criterioActual == RainCriterion::BelowThreshold ? "precipitacion bajo umbral" :
+                criterioActual == RainCriterion::Condition ? "codigo lluvia bajo umbral" : "sin indicio actual",
+                RAIN_THRESHOLD_MM);
+  Serial.printf("[API] lluvia actual para D7 = %s | pronostico 3 h = %s\n",
+                lluviaApi ? "SI" : "NO", lluviaPronosticoApi ? "SI" :
+                estadoPronosticoApi == RainForecastState::Dry ? "NO" : "NO DISPONIBLE");
   actualizarPatronLluvia();
   Serial.printf("[API] D7 = %s | modo = %s | patron = %s | ultima consulta = OK\n",
                 rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO",
@@ -1049,6 +1069,8 @@ void atenderServiciosExternos() {
     unsigned long inicioOperacion = millis();
     bool actualizado = actualizarClimaApi();
     if (!actualizado) {
+      actualizarPronosticoLluvia(millis());
+      actualizarPatronLluvia();
       Serial.printf("[API] D7 = %s | modo = %s | ultima consulta = ERROR; se conserva el ultimo clima valido\n",
                     rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO");
     }
@@ -1160,6 +1182,23 @@ void imprimirClimaExterior(Print &output) {
     struct tm *date = localtime(&weatherLastSuccessTime);
     if (date) strftime(updated, sizeof(updated), "%d/%m/%Y %H:%M:%S", date);
   }
+  // WEATHER_OBSERVATION_BEGIN
+  char observed[12] = {};
+  if (valid && weatherObservedAt != 0) {
+    const time_t now = time(nullptr);
+    const time_t observationTime = static_cast<time_t>(weatherObservedAt);
+    const struct tm *today = localtime(&now);
+    if (today && observationTime > 0 && observationTime <= now) {
+      const int year = today->tm_year;
+      const int day = today->tm_yday;
+      const struct tm *observation = localtime(&observationTime);
+      if (observation) {
+        const bool sameDay = observation->tm_year == year && observation->tm_yday == day;
+        strftime(observed, sizeof(observed), sameDay ? "%H:%M" : "%d/%m %H:%M", observation);
+      }
+    }
+  }
+  // WEATHER_OBSERVATION_END
   output.print(",\"weather\":{\"valid\":");
   output.print(valid ? "true" : "false");
   output.print(",\"temp\":");
@@ -1174,6 +1213,16 @@ void imprimirClimaExterior(Print &output) {
   } else {
     output.print("null");
   }
+  // WEATHER_OBSERVATION_BEGIN
+  output.print(",\"observed\":");
+  if (observed[0]) {
+    output.print('"');
+    output.print(observed);
+    output.print('"');
+  } else {
+    output.print("null");
+  }
+  // WEATHER_OBSERVATION_END
   output.print(",\"stale\":");
   output.print(stale ? "true}" : "false}");
 }
@@ -1186,9 +1235,15 @@ void imprimirContextoLed(Print &output) {
                ledApi.automaticOn() ? "hot" : "normal");
   output.print("\",\"d7\":\"");
   output.print(manual ? "manual" : MODO_PRUEBA_LLUVIA ? "test" : !valid ? "unavailable" :
-               lluviaApi ? "rain" : lluviaPronosticoApi ? "forecast" : "dry");
+               lluviaApi ? "rain" : lluviaPronosticoApi ? "forecast" :
+               rainCriterionApi == RainCriterion::Unconfirmed ? "rain_unconfirmed" :
+               estadoPronosticoApi == RainForecastState::Unavailable ? "forecast_unavailable" :
+               rainCriterionApi == RainCriterion::BelowThreshold ||
+               rainCriterionApi == RainCriterion::Condition ? "below_threshold" : "dry");
   output.print("\",\"criterion\":\"");
   output.print(!valid ? "none" : rainCriterionApi == RainCriterion::Measured ? "precip" :
+               rainCriterionApi == RainCriterion::Unconfirmed ? "unconfirmed" :
+               rainCriterionApi == RainCriterion::BelowThreshold ? "below_threshold" :
                rainCriterionApi == RainCriterion::Condition ? "condition" : "none");
   output.print("\",\"window\":");
   output.print(rainWindowActive ? "true" : "false");
@@ -1218,6 +1273,7 @@ void loop() {
   DIAG_OBSERVAR_WIFI();
 
 // 1) SIEMPRE: actualizar LED de lluvia primero (rápido, sin bloqueos)
+  actualizarPronosticoLluvia(ahora);
   actualizarLedRain(ahora);
 
 // 2) Lectura DHT + alerta
@@ -1883,6 +1939,11 @@ void loop() {
         .weather-status[data-state="stale"] { background: rgba(255,193,7,0.10); color: #d4b675; }
         .weather-location { display: flex; align-items: center; gap: 6px; color: #bdc2cc; font-size: 13px; }
         .weather-location .material-symbols-rounded { font-size: 17px; color: #ff8b5d; }
+        /* WEATHER_OBSERVATION_BEGIN */
+        .weather-location-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px; }
+        .weather-observation { margin-left: auto; white-space: nowrap; font-size: clamp(9px, 2.8vw, 11px); color: #9096a4; }
+        .weather-observation span { color: #bdc2cc; }
+        /* WEATHER_OBSERVATION_END */
         .weather-updated { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; font-size: 11px; color: #9096a4; }
         .weather-updated time { color: #bdc2cc; font-size: 12px; }
 
@@ -2173,7 +2234,12 @@ void loop() {
                 </div>
             </div>
             <div class="card-details">
-                <div class="weather-location"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>Corrientes, Argentina</div>
+                <!-- WEATHER_OBSERVATION_BEGIN -->
+                <div class="weather-location-row">
+                    <div class="weather-location"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>Corrientes, Argentina</div>
+                    <span class="weather-observation">Observación <span id="weatherObserved">sin hora</span></span>
+                </div>
+                <!-- WEATHER_OBSERVATION_END -->
                 <div class="weather-updated"><span>Última consulta exitosa</span><time id="weatherUpdated">Sin datos</time></div>
             </div>
         </article>
@@ -2495,6 +2561,9 @@ void loop() {
             document.getElementById('weatherTemp').textContent = valid ? weather.temp.toFixed(1) : '--';
             document.getElementById('weatherHum').textContent = valid ? weather.hum.toFixed(0) : '--';
             document.getElementById('weatherUpdated').textContent = valid ? (weather.updated || 'Sin fecha') : 'Sin datos';
+            // WEATHER_OBSERVATION_BEGIN
+            document.getElementById('weatherObserved').textContent = valid && weather.observed ? weather.observed : 'sin hora';
+            // WEATHER_OBSERVATION_END
             status.textContent = !valid ? 'Sin datos' : (weather.stale ? 'Datos anteriores' : 'Datos disponibles');
             status.dataset.state = !valid ? 'empty' : (weather.stale ? 'stale' : 'current');
         }
@@ -2537,14 +2606,20 @@ void loop() {
                 } else {
                     if (['hot', 'normal'].includes(context.d6) && Number.isFinite(context.threshold))
                         d6 = `Temperatura ${context.d6 === 'hot' ? '≥' : 'menor a'} ${context.threshold.toLocaleString('es-AR')} °C`;
-                    if (context.d7 === 'rain') d7 = 'Lluvia detectada' + (Number.isFinite(context.precip) ? ` (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)` : '');
-                    else if (forecast) d7 = context.window ? 'Pronóstico de lluvia' : 'Pronóstico (pausa)';
+                    if (context.d7 === 'rain') d7 = 'Lluvia reportada' + (Number.isFinite(context.precip) ? ` (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)` : '');
+                    else if (forecast) d7 = context.window ? 'Pronóstico de lluvia próximas 3 h' : 'Pronóstico 3 h (pausa)';
+                    else if (context.d7 === 'forecast_unavailable') d7 = 'Pronóstico 3 h no disponible';
+                    else if (context.d7 === 'rain_unconfirmed') d7 = 'Lluvia sin confirmar';
+                    else if (context.d7 === 'below_threshold') d7 = context.criterion === 'condition' ?
+                        'Condición de lluvia bajo umbral' :
+                        `Precipitación bajo umbral (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)`;
                     else if (context.d7 === 'dry') d7 = 'Sin lluvia detectada';
                     else if (context.d7 === 'test') d7 = 'Prueba de lluvia';
                 }
             }
             document.getElementById('ledD6Info').textContent = `Rojo · ${state.d6 ? 'Encendido' : 'Apagado'} — ${d6}`;
-            document.getElementById('ledD7Info').textContent = `Amarillo · ${forecast ? 'Intermitente' : state.d7 ? 'Encendido' : 'Apagado'} — ${d7}`;
+            document.getElementById('ledD7Info').textContent = forecast && context.window && weather && weather.valid && !weather.stale ?
+                `Amarillo · ${d7}` : `Amarillo · ${forecast ? 'Intermitente' : state.d7 ? 'Encendido' : 'Apagado'} — ${d7}`;
         }
 
         function errorLed() {

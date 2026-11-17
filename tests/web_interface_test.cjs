@@ -67,6 +67,7 @@ const path = require('node:path');
         await page.evaluate(() => document.fonts.ready);
         assert.equal(await page.locator('#weatherTemp').textContent(), '--');
         assert.equal(await page.locator('#weatherUpdated').textContent(), 'Sin datos');
+        assert.equal(await page.locator('#weatherObserved').textContent(), 'sin hora');
         assert.equal(await page.locator('#ledSwitch').getAttribute('aria-label'), 'LEDs D6/D7');
         assert.equal(await page.locator('#httpClients').textContent(), 'Clientes activos: 1');
         state.clients = { active: 2, limited: false };
@@ -176,12 +177,21 @@ const path = require('node:path');
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => !document.getElementById('ledSwitch').disabled);
 
-        state.weather = { valid: true, temp: 32.4, hum: 0, updated: stamp, stale: false };
+        state.weather = { valid: true, temp: 32.4, hum: 0, updated: stamp, observed: '05:00', stale: false };
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => document.getElementById('weatherTemp').textContent === '32.4');
         assert.equal(await page.locator('#weatherHum').textContent(), '0');
         assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
+        assert.equal(await page.locator('#weatherObserved').textContent(), '05:00');
         assert.notEqual(await page.locator('#time').textContent(), stamp);
+        state.weather.observed = '17/10 23:58';
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('weatherObserved').textContent === '17/10 23:58');
+        assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
+        state.weather.observed = null;
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('weatherObserved').textContent === 'sin hora');
+        assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
         state.weather.hum = 64;
         state.weather.stale = true;
         await page.evaluate(() => actualizarDatos());
@@ -357,11 +367,15 @@ const path = require('node:path');
                 led.mode === 'manual' ? `Amarillo · ${led.d7 ? 'Encendido' : 'Apagado'} — Control manual` :
                 !weather.valid ? 'Amarillo · Apagado — Sin datos meteorológicos' :
                 weather.stale ? 'Amarillo · Apagado — Datos meteorológicos antiguos' :
-                context.d7 === 'rain' ? 'Amarillo · Encendido — Lluvia detectada (0 mm)' :
-                context.d7 === 'forecast' ? `Amarillo · Intermitente — ${context.window ? 'Pronóstico de lluvia' : 'Pronóstico (pausa)'}` :
+                context.d7 === 'rain' ? 'Amarillo · Encendido — Lluvia reportada (0,2 mm)' :
+                context.d7 === 'forecast' ? (context.window ? 'Amarillo · Pronóstico de lluvia próximas 3 h' :
+                    'Amarillo · Intermitente — Pronóstico 3 h (pausa)') :
+                context.d7 === 'forecast_unavailable' ? 'Amarillo · Apagado — Pronóstico 3 h no disponible' :
+                context.d7 === 'rain_unconfirmed' ? 'Amarillo · Apagado — Lluvia sin confirmar' :
+                context.d7 === 'below_threshold' ? `Amarillo · Apagado — ${context.criterion === 'condition' ? 'Condición de lluvia bajo umbral' : `Precipitación bajo umbral (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)`}` :
                 'Amarillo · Apagado — Sin lluvia detectada');
         };
-        const rainContext = {d6:'hot',d7:'rain',criterion:'condition',window:false,precip:0,code:1153,threshold:35};
+        const rainContext = {d6:'hot',d7:'rain',criterion:'precip',window:false,precip:0.2,code:1183,threshold:35};
         await contextCheck(ledState('auto', true, true), rainContext);
         assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Encendido — Temperatura ≥ 35 °C');
         assert.equal(await page.locator('#ledD6Info').evaluate(el => getComputedStyle(el, '::before').backgroundColor), 'rgb(230, 90, 90)');
@@ -380,11 +394,24 @@ const path = require('node:path');
         assert.equal(await localCard.locator('.card-subtitle').textContent(), 'Promedio 3 min');
         assert.equal(await page.locator('.led-context p, .led-context small, .led-context br').count(), 0);
         assert.doesNotMatch(await page.locator('.led-context').textContent(), /Código|Umbral|Última consulta|1153/);
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'below_threshold',precip:0.02}, {...state.weather,stale:false});
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Precipitación bajo umbral (0,02 mm)');
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'condition',precip:0,code:1153}, {...state.weather,stale:false});
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Condición de lluvia bajo umbral');
+        for (const code of [1087, 1000]) {
+            await contextCheck(ledState('auto', false, false),
+                {...rainContext,d6:'normal',d7:'rain_unconfirmed',criterion:'unconfirmed',precip:0.15,code});
+            assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Lluvia sin confirmar');
+        }
+        await contextCheck(ledState('auto', false, false),
+            {...rainContext,d6:'normal',d7:'forecast',criterion:'unconfirmed',precip:0.15,code:1087,window:true});
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Pronóstico de lluvia próximas 3 h');
         await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:true});
         assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Apagado — Temperatura menor a 35 °C');
-        assert.match(await page.locator('#ledD7Info').textContent(), /Amarillo · Intermitente — Pronóstico de lluvia/);
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Pronóstico de lluvia próximas 3 h');
         await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:false});
-        assert.match(await page.locator('#ledD7Info').textContent(), /Amarillo · Intermitente — Pronóstico \(pausa\)/);
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Intermitente — Pronóstico 3 h (pausa)');
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast_unavailable'});
         for (const threshold of [30, 35.5]) for (const hot of [false, true]) {
             await contextCheck(ledState('auto', hot, false),
                 {...rainContext, d6:hot ? 'hot' : 'normal', d7:'dry', threshold},
@@ -431,6 +458,9 @@ const path = require('node:path');
         }));
         assert.notDeepEqual(clearHover, clearBase);
         await page.mouse.move(0, 0);
+        state.weather.observed = '17/10 23:58';
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('weatherObserved').textContent === '17/10 23:58');
         for (const width of [1280, 768, 680, 430, 390, 360, 320]) {
             await page.setViewportSize({ width, height: 900 });
             await page.waitForTimeout(300); // Permitir el resize de Chart.js y las fuentes.
@@ -446,6 +476,16 @@ const path = require('node:path');
                     clear: document.getElementById('btnClear').getBoundingClientRect().toJSON() };
             });
             assert.ok(layout.scroll <= width, `overflow horizontal a ${width}px`);
+            const observationFits = await weatherCard.evaluate(card => {
+                const row = card.querySelector('.weather-location-row').getBoundingClientRect();
+                const location = card.querySelector('.weather-location').getBoundingClientRect();
+                const observation = card.querySelector('.weather-observation').getBoundingClientRect();
+                const consultation = card.querySelector('.weather-updated').getBoundingClientRect();
+                return observation.right <= row.right && location.right <= row.right &&
+                    consultation.top >= observation.bottom &&
+                    observation.left >= location.right && observation.top < location.bottom;
+            });
+            assert.ok(observationFits, `observación junto a la ubicación sin desbordar a ${width}px`);
             // Comparar con el espaciado previo sin modificar la pagina del firmware.
             const spacing = await page.evaluate(() => {
                 const measure = () => [...document.querySelectorAll('.environment-card')].map(card => {
@@ -515,7 +555,13 @@ const path = require('node:path');
                 }
                 mostrarContextoLed({mode:'auto',d6:true,d7:true},
                     {d6:'hot',d7:'rain',precip:0.4,threshold:35}, {valid:true,temp:36.2,stale:false});
-                checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Encendido — Lluvia detectada (0,4 mm)');
+                checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Encendido — Lluvia reportada (0,4 mm)');
+                mostrarContextoLed({mode:'auto',d6:false,d7:false},
+                    {d6:'normal',d7:'rain_unconfirmed',threshold:35}, {valid:true,temp:23,stale:false});
+                const box = document.querySelector('.led-context');
+                checks.push(box.getBoundingClientRect().height <= 32 &&
+                    [...box.children].every(line => line.scrollWidth <= line.clientWidth));
+                checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Apagado — Lluvia sin confirmar');
                 return checks.every(Boolean);
             });
             assert.ok(compact, `dos lineas completas y compactas a ${width}px`);

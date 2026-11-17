@@ -44,10 +44,22 @@ after = re.sub(r"^[ \t]*PERF_[^\n]*\n", "", after, flags=re.M)
 after = re.sub(r"^[^\n]*LED_CONTROL_BEGIN[^\n]*\n[\s\S]*?^[^\n]*LED_CONTROL_END[^\n]*\n",
                "", after, flags=re.M)
 after = after.replace('class="card-heading local-heading"', 'class="card-heading"')
+# Conservar el nodo original de ubicación al retirar su contenedor visual.
+after = re.sub(r'^[ \t]*<!-- WEATHER_OBSERVATION_BEGIN -->\n'
+               r'[^\n]*class="weather-location-row"[^\n]*\n'
+               r'[ \t]*(<div class="weather-location">[^\n]*)\n'
+               r'[\s\S]*?^[ \t]*<!-- WEATHER_OBSERVATION_END -->\n',
+               r'                \1\n', after, flags=re.M)
+after = re.sub(r"^[^\n]*WEATHER_OBSERVATION_BEGIN[^\n]*\n[\s\S]*?^[^\n]*WEATHER_OBSERVATION_END[^\n]*\n",
+               "", after, flags=re.M)
 after = after.replace(
     "// Contexto de la ultima respuesta valida, exclusivamente informativo.\n"
     "float precipApi = NAN;\nint conditionCodeApi = 0;\n"
     "RainCriterion rainCriterionApi = RainCriterion::None;\n", "")
+after = after.replace(
+    "RainForecast pronosticoApi;\n"
+    "RainForecastState estadoPronosticoApi = RainForecastState::Unavailable;\n", "")
+after = after.replace("uint32_t weatherObservedAt = 0;\n", "")
 for addition in [
     "LedApiControl ledApi(LED_API, cambiarControlLluvia, estadoLedLluvia);\n",
     "void cambiarControlLluvia(bool manual, bool on);\n", "bool estadoLedLluvia();\n",

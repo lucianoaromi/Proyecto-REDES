@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <math.h>
 #include <stdint.h>
+#include "rain_forecast.h"
 
 #if ARDUINOJSON_VERSION_MAJOR != 6 || ARDUINOJSON_VERSION_MINOR < 21 || \
     (ARDUINOJSON_VERSION_MINOR == 21 && ARDUINOJSON_VERSION_REVISION < 6)
@@ -13,31 +14,39 @@ struct WeatherReadings {
   float temperature;
   float currentPrecip;
   int conditionCode;
-  int willRain;
-  int rainChance;
-  float dailyPrecip;
   int humidity;
+  RainForecast forecast;
+  uint32_t observedAt;
 };
 
-// Capacidad fija: no depende del largo del pronostico horario descartado.
-constexpr size_t WEATHER_FILTER_CAPACITY = JSON_OBJECT_SIZE(2) + JSON_OBJECT_SIZE(4) + JSON_OBJECT_SIZE(1) +
-    JSON_OBJECT_SIZE(1) + JSON_ARRAY_SIZE(1) + JSON_OBJECT_SIZE(1) + JSON_OBJECT_SIZE(3);
-constexpr size_t WEATHER_JSON_CAPACITY = WEATHER_FILTER_CAPACITY + 256;
+constexpr size_t WEATHER_CURRENT_CAPACITY = JSON_OBJECT_SIZE(1) + JSON_OBJECT_SIZE(5) + JSON_OBJECT_SIZE(1);
+constexpr size_t WEATHER_HOUR_CAPACITY = JSON_ARRAY_SIZE(1) + JSON_OBJECT_SIZE(4);
+constexpr size_t WEATHER_FORECAST_BASE = WEATHER_CURRENT_CAPACITY + JSON_OBJECT_SIZE(2);
+constexpr size_t WEATHER_FILTER_CAPACITY = WEATHER_FORECAST_BASE + JSON_ARRAY_SIZE(1) +
+    JSON_OBJECT_SIZE(1) + WEATHER_HOUR_CAPACITY;
+// Dos dias de hasta 25 horas. 256 bytes para claves y espacio de trabajo del filtro.
+constexpr size_t WEATHER_JSON_CAPACITY = WEATHER_FORECAST_BASE + JSON_ARRAY_SIZE(2) +
+    2 * (JSON_OBJECT_SIZE(1) + 25 * WEATHER_HOUR_CAPACITY) + 256;
 
 enum class WeatherJsonStatus { Ok, InvalidJson, InvalidFields, IncompleteBody, Timeout };
 
 template <typename Input>
-WeatherJsonStatus parseWeatherJson(Input &input, WeatherReadings &output) {
+WeatherJsonStatus parseWeatherJson(Input &input, JsonDocument &document, uint32_t now,
+                                   WeatherReadings &output) {
   StaticJsonDocument<WEATHER_FILTER_CAPACITY> filter;
   filter["current"]["temp_c"] = true;
   filter["current"]["precip_mm"] = true;
   filter["current"]["condition"]["code"] = true;
   filter["current"]["humidity"] = true;
-  filter["forecast"]["forecastday"][0]["day"]["daily_will_it_rain"] = true;
-  filter["forecast"]["forecastday"][0]["day"]["daily_chance_of_rain"] = true;
-  filter["forecast"]["forecastday"][0]["day"]["totalprecip_mm"] = true;
+  filter["current"]["last_updated_epoch"] = true;
+  if (now) {
+    auto hour = filter["forecast"]["forecastday"][0]["hour"][0];
+    hour["time_epoch"] = true;
+    hour["will_it_rain"] = true;
+    hour["chance_of_rain"] = true;
+    hour["precip_mm"] = true;
+  }
 
-  StaticJsonDocument<WEATHER_JSON_CAPACITY> document;
   DeserializationError error = deserializeJson(document, input,
       DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(10));
   if (error || filter.overflowed() || document.overflowed()) {
@@ -45,28 +54,38 @@ WeatherJsonStatus parseWeatherJson(Input &input, WeatherReadings &output) {
   }
 
   JsonObjectConst current = document["current"];
-  JsonObjectConst day = document["forecast"]["forecastday"][0]["day"];
   // is<T>() rechaza tambien campos ausentes, null, booleanos y cadenas numericas.
   if (!current["temp_c"].is<float>() || !current["precip_mm"].is<float>() ||
-      !current["condition"]["code"].is<int>() ||
-      !day["daily_will_it_rain"].is<int>() || !day["daily_chance_of_rain"].is<int>() ||
-      !day["totalprecip_mm"].is<float>() || !current["humidity"].is<int>()) {
+      !current["condition"]["code"].is<int>() || !current["humidity"].is<int>()) {
     return WeatherJsonStatus::InvalidFields;
   }
 
   WeatherReadings candidate = {
     current["temp_c"].as<float>(), current["precip_mm"].as<float>(),
     current["condition"]["code"].as<int>(),
-    day["daily_will_it_rain"].as<int>(), day["daily_chance_of_rain"].as<int>(),
-    day["totalprecip_mm"].as<float>(), current["humidity"].as<int>()
+    current["humidity"].as<int>(), {},
+    current["last_updated_epoch"].is<uint32_t>() ? current["last_updated_epoch"].as<uint32_t>() : 0
   };
   if (!isfinite(candidate.temperature) || !isfinite(candidate.currentPrecip) ||
-      !isfinite(candidate.dailyPrecip) || candidate.currentPrecip < 0 || candidate.dailyPrecip < 0 ||
-      candidate.conditionCode <= 0 ||
-      (candidate.willRain != 0 && candidate.willRain != 1) ||
-      candidate.rainChance < 0 || candidate.rainChance > 100 ||
+      candidate.currentPrecip < 0 || candidate.conditionCode <= 0 ||
       candidate.humidity < 0 || candidate.humidity > 100) {
     return WeatherJsonStatus::InvalidFields;
+  }
+  if (now) {
+    candidate.forecast.capturedAt = now;
+    for (JsonObjectConst day : document["forecast"]["forecastday"].as<JsonArrayConst>()) {
+      for (JsonObjectConst hour : day["hour"].as<JsonArrayConst>()) {
+        if (!hour["time_epoch"].is<uint32_t>() || !hour["will_it_rain"].is<int>() ||
+            !hour["chance_of_rain"].is<int>() || !hour["precip_mm"].is<float>()) continue;
+        const int willRain = hour["will_it_rain"].as<int>();
+        const int chance = hour["chance_of_rain"].as<int>();
+        const float precip = hour["precip_mm"].as<float>();
+        if ((willRain != 0 && willRain != 1) || chance < 0 || chance > 100 ||
+            !isfinite(precip) || precip < 0) continue;
+        candidate.forecast.add(hour["time_epoch"].as<uint32_t>(),
+            willRain == 1 && (chance >= FORECAST_RAIN_CHANCE || precip >= FORECAST_RAIN_MM));
+      }
+    }
   }
   output = candidate; // Ninguna asignacion parcial ante datos invalidos.
   return WeatherJsonStatus::Ok;
@@ -133,10 +152,18 @@ class WeatherJsonReader {
 
 template <typename Client, typename Clock>
 WeatherJsonStatus readWeatherResponse(Client &client, int contentLength, uint32_t timeoutMs,
-                                     WeatherReadings &output, size_t &bytesRead) {
+                                     WeatherReadings &output, size_t &bytesRead, uint32_t now) {
   WeatherJsonReader<Client, Clock> reader(client, timeoutMs, contentLength);
   WeatherReadings candidate;
-  WeatherJsonStatus status = parseWeatherJson(reader, candidate);
+  // Si falta hora o heap, seguir leyendo current con un documento pequeño.
+  DynamicJsonDocument forecastDocument(now ? WEATHER_JSON_CAPACITY : 0);
+  WeatherJsonStatus status;
+  if (forecastDocument.capacity() >= WEATHER_JSON_CAPACITY) {
+    status = parseWeatherJson(reader, forecastDocument, now, candidate);
+  } else {
+    StaticJsonDocument<WEATHER_CURRENT_CAPACITY + 128> currentDocument;
+    status = parseWeatherJson(reader, currentDocument, 0, candidate);
+  }
   if (status == WeatherJsonStatus::Ok && !reader.finish()) {
     status = WeatherJsonStatus::IncompleteBody;
   }

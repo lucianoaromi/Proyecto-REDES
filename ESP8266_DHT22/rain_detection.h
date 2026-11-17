@@ -1,9 +1,10 @@
 #pragma once
 
-// Codigos de lluvia presente de WeatherAPI; se excluyen "possible", "patchy"
-// y "at times" cuando precip_mm es cero para reducir falsos positivos.
+// D7 fijo exige precipitacion desde el umbral y un codigo de lluvia presente.
 // Lista oficial: https://www.weatherapi.com/docs/weather_conditions.json
-enum class RainCriterion { None, Measured, Condition };
+constexpr float RAIN_THRESHOLD_MM = 0.1f;
+
+enum class RainCriterion { None, Measured, BelowThreshold, Condition, Unconfirmed };
 
 inline bool isCurrentRainCode(int code) {
   switch (code) {
@@ -19,6 +20,8 @@ inline bool isCurrentRainCode(int code) {
 }
 
 inline RainCriterion currentRainCriterion(float precipMm, int conditionCode) {
-  if (precipMm > 0.0f) return RainCriterion::Measured;
+  if (precipMm >= RAIN_THRESHOLD_MM)
+    return isCurrentRainCode(conditionCode) ? RainCriterion::Measured : RainCriterion::Unconfirmed;
+  if (precipMm > 0.0f) return RainCriterion::BelowThreshold;
   return isCurrentRainCode(conditionCode) ? RainCriterion::Condition : RainCriterion::None;
 }
