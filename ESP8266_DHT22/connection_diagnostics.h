@@ -53,7 +53,9 @@ void memoriaDiag(ServicioDiag servicio) {
   Serial.print(F("MEMORIA antes_TLS libre="));
   Serial.print(ESP.getFreeHeap());
   Serial.print(F(" bloque_max="));
-  Serial.println(ESP.getMaxFreeBlockSize());
+  Serial.print(ESP.getMaxFreeBlockSize());
+  Serial.print(F(" pila_min_libre="));
+  Serial.println(ESP.getFreeContStack());
 }
 
 void finDiag(ServicioDiag servicio, unsigned long inicio, bool exito,
@@ -67,7 +69,9 @@ void finDiag(ServicioDiag servicio, unsigned long inicio, bool exito,
   Serial.print(F("MEMORIA despues_operacion libre="));
   Serial.print(ESP.getFreeHeap());
   Serial.print(F(" bloque_max="));
-  Serial.println(ESP.getMaxFreeBlockSize());
+  Serial.print(ESP.getMaxFreeBlockSize());
+  Serial.print(F(" pila_min_libre="));
+  Serial.println(ESP.getFreeContStack());
 }
 
 void conexionTlsDiag(ServicioDiag servicio, unsigned long inicio) {
@@ -78,7 +82,9 @@ void conexionTlsDiag(ServicioDiag servicio, unsigned long inicio) {
   Serial.print(F("MEMORIA conexion_TLS_activa libre="));
   Serial.print(ESP.getFreeHeap());
   Serial.print(F(" bloque_max="));
-  Serial.println(ESP.getMaxFreeBlockSize());
+  Serial.print(ESP.getMaxFreeBlockSize());
+  Serial.print(F(" pila_min_libre="));
+  Serial.println(ESP.getFreeContStack());
 }
 
 void cabecerasWeatherDiag(int codigo, unsigned long inicio) {
@@ -91,7 +97,9 @@ void cabecerasWeatherDiag(int codigo, unsigned long inicio) {
   Serial.print(F("MEMORIA despues_GET libre="));
   Serial.print(ESP.getFreeHeap());
   Serial.print(F(" bloque_max="));
-  Serial.println(ESP.getMaxFreeBlockSize());
+  Serial.print(ESP.getMaxFreeBlockSize());
+  Serial.print(F(" pila_min_libre="));
+  Serial.println(ESP.getFreeContStack());
 }
 
 void reconexionWifiDiag() {
@@ -107,21 +115,6 @@ void inicioWifiDiag() {
 void inicioNtpDiag() {
   prefijoDiag(F("NTP"), millis());
   Serial.println(F("INICIO servicio SNTP configurado"));
-}
-
-void clienteHttpDiag(unsigned long ahora) {
-  if (WiFi.status() != WL_CONNECTED || !horaValidaParaTLS()) return;
-  bool telegramPendiente = avisoInicioPendiente || alertaPendiente.length() > 0;
-  if (telegramPendiente &&
-      (!intentoTelegramRealizado || ahora - ultimoIntentoTelegram >= EXTERNAL_RETRY_MS)) {
-    estadoDiag(ServicioDiag::Telegram, EstadoDiag::HttpLocal,
-               F("APLAZADA"), F("cliente HTTP local en atencion"));
-  } else if (!rainWindowActive &&
-             (climaInicialPendiente || ahora - lastWeatherCheck >= WEATHER_INTERVAL) &&
-             (!intentoWeatherRealizado || ahora - ultimoIntentoWeather >= EXTERNAL_RETRY_MS)) {
-    estadoDiag(ServicioDiag::WeatherAPI, EstadoDiag::HttpLocal,
-               F("APLAZADA"), F("cliente HTTP local en atencion"));
-  }
 }
 
 void observarWifiDiag() {
@@ -175,7 +168,6 @@ void aplazamientoTlsDiag(ServicioDiag servicio) {
 #define DIAG_RECONEXION_WIFI() reconexionWifiDiag()
 #define DIAG_INICIO_WIFI() inicioWifiDiag()
 #define DIAG_INICIO_NTP() inicioNtpDiag()
-#define DIAG_CLIENTE_HTTP(...) clienteHttpDiag(__VA_ARGS__)
 #define DIAG_APLAZAMIENTO_TLS(...) aplazamientoTlsDiag(__VA_ARGS__)
 #define DIAG_MARCAR_NTP() do { ntpMomentoDiag = millis(); ntpEventoDiag = true; } while (0)
 #define DIAG_OBSERVAR_NTP() observarNtpDiag()
@@ -205,7 +197,6 @@ void aplazamientoTlsDiag(ServicioDiag servicio) {
 #define DIAG_RECONEXION_WIFI() ((void)0)
 #define DIAG_INICIO_WIFI() ((void)0)
 #define DIAG_INICIO_NTP() ((void)0)
-#define DIAG_CLIENTE_HTTP(...) ((void)0)
 #define DIAG_APLAZAMIENTO_TLS(...) ((void)0)
 #define DIAG_MARCAR_NTP() ((void)0)
 #define DIAG_OBSERVAR_NTP() ((void)0)

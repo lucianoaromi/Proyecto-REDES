@@ -33,8 +33,9 @@ pueden repetirse en varias filas; la fecha no se renueva al guardar el CSV.
 - La cabecera anterior reconocida es la que generaba el firmware:
   `FechaHora,Temperatura,Hum.edad`. Un formato desconocido o una fila incompleta
   no se reescriben automaticamente: se conserva el archivo y se informa error.
-- Los archivos vacios sin registros se contemplan. Un archivo nuevo de cero bytes
-  puede recibir su cabecera sin perder registros.
+- El arranque distingue ausencia, archivo presente y error mediante `SPIFFS_stat`.
+  Crea el archivo ausente de forma exclusiva. Para un archivo vacío comprueba
+  el nombre, el tamaño y la posición final del descriptor antes de escribir la cabecera.
 - `/csvinfo` conserva exactamente `first` y `last`, obtenidos de la cache combinada.
   El arranque recorre cada archivo una vez; el nombre de descarga usa esa cache.
   No se recorre el historial en las consultas periodicas de la pagina.
@@ -59,24 +60,88 @@ ademas de la fila. No se eliminan datos para obtener espacio: si no hay margen,
 se omite ese guardado y se vuelve a intentar en el siguiente intervalo. Las
 mediciones, graficas, comunicaciones y alertas siguen su logica anterior.
 
-La rotacion prepara y verifica `/historial_clima.tmp`, renombra el archivo lleno
-a `/historial_clima.bak`, instala el temporal y luego retira el respaldo. El arranque
-restaura el respaldo si falta el archivo activo o completa la limpieza si el
-reemplazo tiene cabecera valida. Ante un estado ambiguo conserva ambos archivos
-y suspende el CSV. El legado queda fuera de esas operaciones.
+El diagnóstico de almacenamiento distingue registro normal, espacio insuficiente
+y error de consulta de SPIFFS (incluidos tamaños incoherentes). Emite mensajes
+solo al cambiar de estado. Con información válida muestra los bytes disponibles
+antes de la escritura y los requeridos, incluyendo el mismo margen de un bloque.
+La primera fila confirmada anuncia registro normal. Después de un problema de
+espacio o consulta, anuncia registro reanudado únicamente tras verificar una
+nueva fila y completar cualquier rotación necesaria. Los errores de integridad
+y los archivos ambiguos conservan sus suspensiones y diagnósticos existentes.
+Recuperar espacio o información válida por sí solo no reactiva esas escrituras.
+Este seguimiento reside en RAM y vuelve a su estado inicial al reiniciar.
+
+La rotación crea `/historial_clima.tmp` de forma exclusiva, aparta el archivo lleno
+como `/historial_clima.bak` e instala el temporal. Antes de retirar el respaldo
+comprueba que el reemplazo completo contiene exactamente la cabecera y su terminador.
+Si al arrancar coexisten activo y respaldo, ambos se conservan y se suspende el CSV.
+Si solo queda el respaldo, se validan todas sus filas y se restaura con un renombrado
+que rechaza un destino ocupado. Un temporal inesperado o un error de metadatos
+suspende las escrituras. Si se recupera un archivo lleno, los reinicios lo conservan
+hasta que la siguiente muestra reanuda la política normal de rotación. En ese
+caso el respaldo se conserva hasta verificar la primera fila del nuevo archivo.
 Los archivos auxiliares son internos de SPIFFS; no se generan en el repositorio.
 
-Se comprueban el numero exacto de bytes escritos y los errores de escritura/flush.
-Una escritura parcial suspende nuevos append para no concatenar filas rotas.
-El arranque tambien detecta filas truncadas. En ese estado `/csv` devuelve HTTP 500
-en lugar de entregar el archivo como integro; se conservan los archivos para
-recuperacion. Un error de red o lectura posterior a enviar las cabeceras HTTP
-puede cortar una descarga; se registra un diagnostico y hay que repetir/verificar
-la descarga. SPIFFS no ofrece una garantia absoluta ante corrupcion fisica o
-cortes arbitrarios: las recuperaciones anteriores se verifican por simulacion,
-no por pruebas electricas de corte en esta etapa.
+Para guardar cada muestra se comprueba el desplazamiento al final del archivo
+existente y se escribe la fila una sola vez. Tras cerrar, el firmware reabre
+en lectura, verifica el tamaño final y compara la fila completa, incluido CRLF,
+en bloques de hasta 32 bytes. Solo entonces actualiza el contador y las fechas
+y permite que esa fila active la rotación de las 8640 muestras. Si falla la
+escritura o la verificación, se suspende el registro y se informa por serie.
+Esta comprobación establece que SPIFFS puede releer la fila en ese momento.
+La persistencia frente a un corte eléctrico posterior requiere otras pruebas.
 
-Clear elimina los dos historiales y auxiliares y crea la cabecera nueva. Si alguna
+## Recuperación de una última fila incompleta
+
+Si el historial termina a mitad de una fila, el monitor suspende las escrituras CSV
+y mantiene disponibles mediante `GET /csv` las filas completas anteriores. El
+arranque y la descarga verifican la cabecera, las columnas y el formato de fechas
+y números. Una fila sin terminador queda fuera de la descarga aunque sus campos
+parezcan completos. También puede recuperarse una última fila con terminador si
+contiene el comienzo reconocible de un registro al que le faltan campos.
+Las fechas de la caché y el contador reflejan únicamente las filas completas.
+
+La descarga parcial conserva las seis columnas y se identifica por el prefijo
+`parcial_` del nombre y la cabecera HTTP `X-CSV-Estado: parcial`. Requiere al
+menos un registro verificado entre los dos archivos, en orden legado y activo.
+Una fila inválida intermedia, una cabecera incorrecta, un fallo de lectura o la
+coexistencia del activo y su respaldo producen HTTP 500 antes de ofrecer el CSV.
+Una cola incompleta del legado seguida de registros del activo es un hueco
+intermedio. La recuperación parcial deja intactos los archivos y respaldos,
+incluso después de reiniciar.
+
+En una descarga se verifica primero el historial y después se transmite hasta
+el último terminador validado. La respuesta anuncia la longitud exacta y reserva
+el último bloque hasta completar la relectura. Si SPIFFS falla durante el envío,
+el monitor registra el error y cierra la conexión con menos bytes de los
+anunciados, de modo que el cliente HTTP puede detectar la descarga interrumpida.
+
+Clear requiere confirmacion y una clave introducida en el navegador. Enviar
+`POST /clearcsv` con `Authorization: Bearer <clave>` permite solicitar el borrado.
+El ESP8266 valida la clave antes de cualquier acceso a SPIFFS. `GET` recibe 405.
+La clave se configura exclusivamente en el `secrets.h` ignorado por Git:
+
+```cpp
+#define CSV_CLEAR_PASSWORD ""
+```
+
+Reemplazar el valor vacio por una clave propia, larga y aleatoria de hasta 64
+caracteres ASCII imprimibles sin espacios. Ausente, vacia o con formato invalido,
+el borrado queda deshabilitado (503). Una clave incorrecta o ausente recibe 403.
+SPIFFS sin montar tambien impide borrar (503). El lector HTTP comparte un plazo
+total de 1000 ms desde la aceptacion del cliente para la linea de solicitud y
+las cabeceras. Cada linea admite 256 bytes sin CRLF y el bloque de cabeceras
+admite 2048 bytes, incluidas las terminaciones y la linea vacia final.
+Se rechazan autorizaciones duplicadas y cuerpos de solicitud. La clave no se
+incorpora al HTML, URL, registros ni almacenamiento persistente del navegador.
+Cancelar cualquiera de los dos dialogos conserva el historial sin enviar POST.
+
+HTTP local transmite la clave sin cifrar. Un atacante capaz de observar o alterar
+el trafico de la LAN puede capturarla y reutilizarla. La autorizacion no incluye
+proteccion contra repeticion ni limitacion de intentos. Usar una clave exclusiva
+y una red local confiable. Las operaciones conservan su caracter no atomico.
+
+Con autorizacion valida, Clear elimina los dos historiales y auxiliares y crea la cabecera nueva. Si alguna
 operacion falla responde HTTP 500 y la interfaz muestra error, sin modificar el
 diseno. El borrado de varios archivos no es una transaccion atomica: un error
 puede dejar parte de los archivos sin borrar; la cache se reconstruye con lo que
@@ -84,17 +149,19 @@ exista. No se ha ejecutado Clear contra un dispositivo real durante este trabajo
 
 ## Recursos y pruebas
 
-No hay bibliotecas nuevas. Se usan buffers acotados: fila de 160 bytes y salida
-de descarga de 512 bytes, sin cargar el archivo entero en RAM. Se conservan los
+No hay bibliotecas nuevas. Se usan bloques de lectura de 256 bytes, una fila de
+160 bytes y un búfer de salida de 512 bytes, sin cargar el archivo entero en RAM. Se conservan los
 diagnosticos de memoria existentes; el heap y el peor caso de pila con Wi-Fi/TLS
 requieren mediciones fisicas. El recorrido de arranque y la descarga siguen siendo
-sincronos; el primero cede al SDK por fila, pero puede aumentar el tiempo de arranque
+sincronos; el lector cede al SDK por bloque, pero puede aumentar el tiempo de arranque
 si ambos archivos son grandes. No hay recorridos nuevos en `/data` ni `/csvinfo`.
 
 Las pruebas de `csv_date_cache_test.py` ejecutan las funciones y rutas C++ reales
 con SPIFFS simulado: preservacion byte a byte de 5292 lineas antiguas, nuevas
 columnas, vacios, ceros, clima repetido con fecha fija, cache, descarga con escrituras
-parciales de red, errores, espacio, rotacion y estados interrumpidos. La suite del
+parciales de red, errores, espacio, rotacion y estados interrumpidos. También se
+prueban la descarga parcial de 5292 registros, dos reinicios con la misma cola
+dañada y errores de lectura antes y después de emitir las cabeceras. La suite del
 navegador comprueba la descarga de seis columnas y el error de Clear con datos
 ficticios; no contacta WeatherAPI ni Telegram.
 

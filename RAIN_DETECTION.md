@@ -32,7 +32,7 @@ al menos 0,4 mm. Las dos constantes están en `rain_forecast.h`.
 
 La lluvia actual tiene prioridad y enciende D7 continuamente. Con solo
 pronóstico, D7 parpadea cada 500 ms en ráfagas de 60 segundos cada 5 minutos.
-El PWM automático es 64/255, el mismo
+El PWM automático es 32/255, el mismo
 brillo que el modo manual; el [core ESP8266 3.1.2](https://arduino-esp8266.readthedocs.io/en/3.1.2/reference.html#analog-output)
 define 0–255 por defecto. El modo manual conserva prioridad.
 

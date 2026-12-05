@@ -40,9 +40,13 @@ generaciones de alertas. La primera consulta meteorologica se reintenta cada
 30 segundos hasta obtener datos; despues se conserva el intervalo de diez
 minutos y la condicion de no consultar durante la ventana de lluvia.
 
-Las conexiones externas se inician solo cuando el servidor no tiene un cliente
-pendiente, y se ejecuta como maximo una por iteracion. Son sincronicas: un cliente
-que llegue durante una conexion TLS puede esperar. Los limites de E/S de la
+Sin clientes HTTP pendientes, un servicio habilitado obtiene el turno enseguida.
+Con clientes en cola, el firmware les da preferencia durante 2 segundos desde
+que observa un servicio listo. Cumplido ese plazo, la siguiente decisión concede
+un turno externo. Si ambos servicios están listos, alternan, con Telegram primero
+en el arranque. Tras cada turno, HTTP vuelve a tener preferencia. El plazo mide
+la espera entre decisiones del bucle. Una descarga CSV o una conexión TLS en
+curso debe terminar antes de la siguiente decisión. Los limites de E/S de la
 aplicacion son de 5 segundos y la lectura meteorologica mantiene un limite total
 de 3 segundos, sin un corte por longitud del JSON. DNS, TCP y el handshake tienen los limites internos
 del core; en 3.1.2 el contexto TLS utiliza un timeout interno de 15 segundos.

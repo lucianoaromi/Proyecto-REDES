@@ -23,14 +23,62 @@ def function(source, name):
 
 path = "ESP8266_DHT22/ESP8266_DHT22.ino"
 before, after = original(path), (root/path).read_text(encoding="utf-8")
+
+# SVG locales verificados con red externa bloqueada en la suite web.
+after = re.sub(r"^[^\n]*LOCAL_ICONS_BEGIN[^\n]*\n[\s\S]*?^[^\n]*LOCAL_ICONS_END[^\n]*\n", "", after, flags=re.M)
+def original_icon(match):
+    attrs, name = match.groups()
+    if 'local-icon icon ' in attrs or 'local-icon lunar-icon-title' in attrs:
+        attrs = attrs.replace('local-icon ', '')
+    else:
+        attrs = attrs.replace('local-icon', 'material-symbols-rounded')
+    if 'header-icon' not in attrs and 'btn-icon' not in attrs:
+        attrs += ' aria-hidden="true"'
+    return '<span' + attrs + '>' + name + '</span>'
+after = re.sub(r'<span([^>]*) aria-hidden="true"><svg focusable="false"><use href="#icon-([a-z_]+)"></use></svg></span>', original_icon, after)
+after = after.replace('.local-icon', '.material-symbols-rounded')
+for selector in ['.icon', '.lunar-icon-title']:
+    after = after.replace('        ' + selector + ' {\n', '        ' + selector + " {\n            font-family: 'Material Symbols Rounded';\n")
+after = after.replace('    <script id="chartLibrary"', '    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded" />\n    <script id="chartLibrary"')
+
+# Disponibilidad Chart.js cubierta por escenarios CDN bloqueado/lento en la suite web.
+after = re.sub(r"^[^\n]*CHART_AVAILABILITY_BEGIN[^\n]*\n[\s\S]*?^[^\n]*CHART_AVAILABILITY_END[^\n]*\n", "", after, flags=re.M)
+after = re.sub(r"^[^\n]*CHART_AVAILABILITY_GUARD[^\n]*\n", "", after, flags=re.M)
+after = re.sub(r'<p class="chart-message" role="status">[^<]*</p>', '', after)
+after = after.replace('id="chartLibrary" async ', '')
+after = after.replace("document.addEventListener('DOMContentLoaded',", "window.addEventListener('load',")
+after = after.replace("            inicializarGraficos();", "            crearGraficos();")
+
+# La recepcion HTTP y la autorizacion CSV tienen pruebas dedicadas.
+receive_start = after.index("  const uint32_t receptionStarted = millis();")
+receive_end = after.index("  // LED_CONTROL_BEGIN", receive_start)
+old_receive_start = before.index("  DIAG_CLIENTE_HTTP(millis());", before.index("  WiFiClient client = server.available();"))
+old_receive_end = before.index("  // /data", old_receive_start)
+after = after[:receive_start] + before[old_receive_start:old_receive_end] + after[receive_end:]
+after = after.replace('strncmp(requestLine, "GET /csvinfo ", 13) == 0', 'requestLine.startsWith("GET /csvinfo ")')
+clear_ui_start = "        document.getElementById('btnClear').addEventListener('click', function () {"
+def replace_clear_ui(current, previous):
+    start = current.index(clear_ui_start)
+    end = current.index("    </script>", start)
+    old_start = previous.index(clear_ui_start)
+    old_end = previous.index("    </script>", old_start)
+    return current[:start] + previous[old_start:old_end] + current[end:]
+after = replace_clear_ui(after, before)
+after = re.sub(r"^[^\n]*CONNECTIVITY_ALERT_BEGIN[^\n]*\n[\s\S]*?^[^\n]*CONNECTIVITY_ALERT_END[^\n]*\n",
+               "", after, flags=re.M)
+# La nueva prioridad de salida se ejecuta en las pruebas LED/Ticker.
+after = after.replace("ledApi.automaticBlocked()", "ledApi.manual()")
 assert "pinMode(LED_API, OUTPUT);" in after and "pinMode(LED_RAIN, OUTPUT);" in after
 assert after.index("pinMode(LED_RAIN, OUTPUT);") < after.index("ledApi.begin();")
-assert after.count("ledApi.weather(tempApi);") == 1
+assert after.count("ledApi.weather(vigente ? tempApi : NAN);") == 1
 assert "digitalWrite(LED_API" not in after
-assert 'ledApi.handleRequest(requestLine.c_str(), client)' in after
+assert 'ledApi.handleRequest(requestLine, client)' in after
 # El contador se verifica con el bloque /data real y sus pruebas especificas.
 after = re.sub(r"^[^\n]*HTTP_CLIENTS_BEGIN[^\n]*\n[\s\S]*?^[^\n]*HTTP_CLIENTS_END[^\n]*\n", "", after, flags=re.M)
-after = after.replace('HttpActiveClients::isDataRequest(requestLine.c_str())', 'requestLine.indexOf("GET /data") >= 0')
+after = after.replace('HttpActiveClients::isDataRequest(requestLine)', 'requestLine.indexOf("GET /data") >= 0')
+assert after.count('resetDiagnostics.printState(client, millis(), ESP);') == 1
+after = after.replace('    client.print(F(",\\"diagnostics\\":"));\n'
+                      '    resetDiagnostics.printState(client, millis(), ESP);\n', '')
 after = after.replace("                .then(r => {\n                    if (!r.ok) throw new Error('Error HTTP /data');\n                    return r.json();\n                })", "                .then(r => r.json())")
 # El CSV combinado tiene pruebas propias; comparar intacto el resto del servidor.
 after = after.replace(function(after, "obtenerNombreCSV"), function(before, "obtenerNombreCSV"))
@@ -60,10 +108,13 @@ after = after.replace(
     "RainForecast pronosticoApi;\n"
     "RainForecastState estadoPronosticoApi = RainForecastState::Unavailable;\n", "")
 after = after.replace("uint32_t weatherObservedAt = 0;\n", "")
+after = after.replace("WeatherObservation::State estadoObservacion = WeatherObservation::State::Unverified;\n", "")
+after = after.replace("bool weatherQueryError = false;\n", "")
+after = after.replace(' id="weatherSource"', '')
 for addition in [
     "LedApiControl ledApi(LED_API, cambiarControlLluvia, estadoLedLluvia);\n",
     "void cambiarControlLluvia(bool manual, bool on);\n", "bool estadoLedLluvia();\n",
-    "const uint16_t BRILLO_LLUVIA_MANUAL = 64; // Core 3.1.2: PWM 0..255 (~25%).\n",
+    "const uint16_t BRILLO_LLUVIA_MANUAL = 32; // Core 3.1.2: PWM 0..255 (~12,5%).\n",
 ]:
     assert addition in after
     after = after.replace(addition, "")
@@ -74,19 +125,21 @@ for name in ["toggleRainLed", "stopRainWindow", "startRainWindow", "disableRainP
     normalized = normalized.replace("    rainLedState = true;\n", "")
     assert normalized == function(before, name), name
     after = after.replace(actual, normalized)
-old_led = function(before, "actualizarClimaApi").split(
-    "  // --------- LED DE TEMPERATURA ----------\n", 1)[1].split(
-    "  DIAG_ESTADO(ServicioDiag::WeatherAPI", 1)[0]
-assert "  ledApi.weather(tempApi);\n" in after
-after = after.replace("  ledApi.weather(tempApi);\n", old_led)
 def without_blank_lines(text):
     return "\n".join(line for line in text.splitlines() if line.strip())
-functions = ["horaValidaParaTLS", "configurarTLS", "enviarTelegram",
-             "actualizarFiltro", "actualizarHistorial",
-             "obtenerFechaHora", "urlEncode", "fechaFutura", "calcularLunas", "faseLunar", "faseNombre",
+# El CSV y TLS comparten el reloj validado. dht_history_test ejecuta el callback
+# SNTP, el acceso al reloj, las ventanas y el formateo con muestras simuladas.
+assert function(after, "horaValidaParaTLS").endswith("return horaSincronizadaActual() != 0;\n}")
+assert "String obtenerFechaHora() {\n  return obtenerFechaHora(time(nullptr));\n}" in after
+assert function(after, "obtenerFechaHora").replace("obtenerFechaHora(time_t now) {",
+       "obtenerFechaHora() {\n  time_t now = time(nullptr);") == function(before, "obtenerFechaHora")
+# Normalizar unicamente el almacenamiento flash de textos Serial para comparar el comportamiento.
+after = re.sub(r'Serial\.(print|println)\(F\(("(?:[^"\\]|\\.)*")\)\)', r'Serial.\1(\2)', after)
+after = re.sub(r'Serial\.printf_P\(PSTR\(("(?:[^"\\]|\\.)*")\)', r'Serial.printf(\1', after)
+functions = ["configurarTLS", "enviarTelegram", "actualizarFiltro",
+             "urlEncode", "fechaFutura", "calcularLunas", "faseLunar", "faseNombre",
              "faseIcono", "stopRainWindow", "startRainWindow", "disableRainPattern", "enableRainPattern",
-             "actualizarPatronLluvia", "actualizarLedRain", "obtenerNombreCSV",
-             "imprimirClimaExterior"]
+             "actualizarPatronLluvia", "obtenerNombreCSV"]
 for name in functions:
     assert without_blank_lines(function(before, name)) == without_blank_lines(function(after, name)), f"Funcion modificada: {name}"
 for filename in ["tls_certificates.h"]:
@@ -96,6 +149,10 @@ for filename in ["tls_certificates.h"]:
 # leerDHT y sus consumidores se verifican ejecutando el C++ real en dht_history_test.py.
 anchor = "  WiFiClient client = server.available();"
 expected_server = before.split(anchor, 1)[1]
+# La admision del cliente y los turnos externos se ejercitan con la cola simulada.
+expected_server = expected_server.replace(
+    "  if (!client) {\n    atenderServiciosExternos();\n    return;\n  }\n",
+    "  if (!client) return;\n", 1)
 # El encabezado meteorologico responsive se comprueba en las pruebas de interfaz.
 after = re.sub(r"^[^\n]*WEATHER_HEADER_LAYOUT_BEGIN[^\n]*\n[\s\S]*?^[^\n]*WEATHER_HEADER_LAYOUT_END[^\n]*\n",
                "", after, flags=re.M)
@@ -118,6 +175,29 @@ end = expected_server.index("                    agregarPunto(tempChart", start)
 expected_server = expected_server[:start] + expected_server[end:]
 expected_server = expected_server.replace("tempSmoothed", "d.temp").replace("humSmoothed", "d.hum")
 actual_server = without_clear_endpoint(after.split(anchor, 1)[1])
+# Aislamiento de fallos Chart.js cubierto por pruebas de polling e interfaz.
+actual_server = actual_server.replace('protegerGraficos(() => chart.update(), chart);', 'chart.update();')
+# La presentación de vigencia y errores se ejercita en las pruebas web.
+actual_server = actual_server.replace(function(actual_server, "actualizarClimaExterior"),
+                                      function(expected_server, "actualizarClimaExterior"))
+# El polling de ambos endpoints se valida ejecutando el JavaScript real.
+actual_server = actual_server.replace(
+    "        const HTTP_POLL_TIMEOUT_MS = 15000;\n"
+    "        let datosPendientes = false;\n"
+    "        let csvInfoPendiente = false;\n\n", "")
+
+# Validez local cubierta por endpoint, promedio y polling con muestras simuladas.
+actual_server = actual_server.replace(' id="sensorStatus" title="Promedio 3 min"', '')
+actual_server = actual_server.replace('Esperando primera lectura</p>', 'Promedio 3 min</p>')
+a = actual_server.index('    const bool sensorValid =')
+b = actual_server.index('    float avgT, avgH;', a)
+actual_server = actual_server[:a] + '    client.print(tOut, 1);\n    client.print(",\\"hum\\":");\n    client.print(hOut, 0);\n' + actual_server[b:]
+for value, digits in [('tempMin',1),('tempMax',1),('humMin',0),('humMax',0)]:
+    actual_server = actual_server.replace(f'if (localAverage.hasSample()) client.print({value}, {digits}); else client.print("null");', f'client.print({value}, {digits});')
+a = actual_server.index('        let ultimaMuestraLocal')
+b = actual_server.index('        function actualizarDatos()', a)
+actual_server = actual_server[:a] + actual_server[b:]
+actual_server = actual_server.replace('        const HTTP_POLL_TIMEOUT_MS = 15000;\n        let datosPendientes = false;\n        let csvInfoPendiente = false;\n', '')
 # Normalizar solo la presentación y campos del promedio de tres minutos.
 actual_server = actual_server.replace(
     '    float avgT, avgH;\n    bool avgValid = localAverage.get(millis(), avgT, avgH);\n'
@@ -148,6 +228,10 @@ expected_server = expected_server.replace(
     "                    ESCALA_HUMEDAD();")
 actual_server = actual_server.replace("                    actualizarEscalaHumedad();",
                                       "                    ESCALA_HUMEDAD();")
+for polling_name in ["actualizarDatos", "cargarInfoCSV"]:
+    actual_server = actual_server.replace(
+        "function " + function(actual_server, polling_name),
+        "function " + function(expected_server, polling_name), 1)
 def without_temp_chart(text):
     start = "            tempChart = new Chart(tctx, {"
     end = "            humChart = new Chart(hctx, {"
@@ -159,11 +243,17 @@ anchor = "const uint16_t BRILLO_LLUVIA"
 expected_constants = before.split(anchor, 1)[1].split("WiFiServer server(80);", 1)[0]
 expected_constants = expected_constants.replace(
     " = 15; ",
-    " = 64; // ~25 % del PWM 0..255; igual al brillo manual probado.")
+    " = 32; // ~12,5 % del PWM 0..255; igual al brillo manual probado.")
 expected_constants = expected_constants.replace("// Variables globales (valor crudo promediado)", "// Variables globales (ultima lectura valida con offsets)")
 expected_constants = expected_constants.replace("ALPHA_FILTRO = 0.2;", "ALPHA_FILTRO = 0.5;")
 expected_constants = expected_constants.replace("10000UL;  // 10 segundos", "2500UL;   // 2,5 segundos (DHT: minimo 2 s)")
-assert expected_constants == after.split(anchor, 1)[1].split("WiFiServer server(80);", 1)[0]
+expected_constants = expected_constants.replace("void actualizarLedRain(unsigned long ahora);", "void actualizarLedsClima(unsigned long ahora);")
+# Sólo los acumuladores parciales cambiaron entre el anillo de 60 puntos y las sumas CSV.
+actual_constants = after.split(anchor, 1)[1].split("WiFiServer server(80);", 1)[0]
+old_start = expected_constants.index("unsigned long lastHistMinute")
+new_start = actual_constants.index("struct MinutoHistorico {")
+assert expected_constants[:old_start] == actual_constants[:new_start]
+assert expected_constants.split("float csvTempSum", 1)[1] == actual_constants.split("float csvTempSum", 1)[1]
 assert "wifiProvisioning.begin(WIFI_CONFIG_AP_PASSWORD, ssid, password);" in after
 assert "WiFi.begin(ssid, password)" not in after
 assert subprocess.check_output(["git", "ls-files", "--", "ESP8266_DHT22/secrets.h"], cwd=root) == b""

@@ -2,7 +2,7 @@
 
 // D7 fijo exige precipitacion desde el umbral y un codigo de lluvia presente.
 // Lista oficial: https://www.weatherapi.com/docs/weather_conditions.json
-constexpr float RAIN_THRESHOLD_MM = 0.1f;
+constexpr float RAIN_THRESHOLD_MM = 1.5f;
 
 enum class RainCriterion { None, Measured, BelowThreshold, Condition, Unconfirmed };
 

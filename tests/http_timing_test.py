@@ -13,7 +13,7 @@ source = (root / "ESP8266_DHT22/ESP8266_DHT22.ino").read_text(encoding="utf-8")
 def function(name):
     start = re.search(r"^(?:String|void) " + name + r"\([^\n]*\) \{", source, re.M).start()
     return source[start:source.index("\n}", start)+2]
-body = source.split('  if (requestLine.startsWith("GET /csvinfo ")) {\n', 1)[1]
+body = source.split('  if (strncmp(requestLine, "GET /csvinfo ", 13) == 0) {\n', 1)[1]
 body = body.split("\n  // Página principal", 1)[0].rsplit("\n  }", 1)[0]
 prefix = r'''
 #include <cstdint>

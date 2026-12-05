@@ -13,9 +13,25 @@ class LedApiControl {
 
   bool manual() const { return manual_; }
   bool automaticOn() const { return automaticOn_; }
+  bool automaticBlocked() const { return manual_ || connectionAlert_; }
+
+  void connectionAlert(bool active) {
+    if (connectionAlert_ == active) return;
+    connectionAlert_ = active; // Bloquear callbacks de lluvia antes de desarmarlos.
+    if (manual_) return;
+    write(active ? false : automaticOn_);
+    rainMode_(active, false);
+  }
+
+  void tickConnectionAlert() {
+    if (manual_ || !connectionAlert_) return;
+    write(!on_);
+    rainMode_(true, on_);
+  }
 
   void begin() {
     manual_ = false;
+    connectionAlert_ = false;
     automaticOn_ = false;
     write(false);
     rainMode_(false, false);
@@ -23,7 +39,7 @@ class LedApiControl {
 
   void weather(float temperature) {
     automaticOn_ = !isnan(temperature) && temperature >= TEMPERATURE_THRESHOLD_C;
-    if (!manual_) write(automaticOn_);
+    if (!automaticBlocked() && automaticOn_ != on_) write(automaticOn_);
   }
 
   template <typename Output>
@@ -57,8 +73,8 @@ class LedApiControl {
       else if (put && matches(target, length, "/led?mode=auto")) {
         if (manual_) {
           manual_ = false;
-          write(automaticOn_);
-          rainMode_(false, false);
+          write(connectionAlert_ ? false : automaticOn_);
+          rainMode_(connectionAlert_, false);
         }
         status = 200;
       } else if (put && (matches(target, length, "/led?mode=manual&on=1") ||
@@ -100,4 +116,5 @@ class LedApiControl {
   bool manual_ = false;
   bool automaticOn_ = false;
   bool on_ = false;
+  bool connectionAlert_ = false;
 };

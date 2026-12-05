@@ -18,13 +18,25 @@
 #include <time.h>
 #include <coredecls.h>
 #include <FS.h>
+#include <algorithm>
+#include "csv_spiffs.h"
 #include <math.h>
 #include "secrets.h"
+#include "csv_clear_auth.h"
+#include "http_request_reader.h"
 #include "tls_certificates.h"
 #include "weather_json.h"
+#include "weather_observation.h"
 #include "wifi_provisioning.h"
 #include "http_timing_diagnostics.h"
 #include "led_api_control.h"
+// CONNECTIVITY_ALERT_BEGIN
+#include "connectivity_monitor.h"
+#include "connectivity_probe.h"
+ConnectivityProbe connectivityProbe;
+ConnectivityMonitor<ConnectivityProbe> connectivity(connectivityProbe);
+Ticker connectivityTicker;
+// CONNECTIVITY_ALERT_END
 // HTTP_CLIENTS_BEGIN
 #include "http_active_clients.h"
 #include "csv_weather_format.h"
@@ -40,8 +52,8 @@ HttpActiveClients httpClients;
 // =============================
 // Brillo del LED de lluvia (Core 3.1.2: 0 = apagado, 255 = máximo)
 // =============================
-const uint16_t BRILLO_LLUVIA = 64; // ~25 % del PWM 0..255; igual al brillo manual probado.
-const uint16_t BRILLO_LLUVIA_MANUAL = 64; // Core 3.1.2: PWM 0..255 (~25%).
+const uint16_t BRILLO_LLUVIA = 32; // ~12,5 % del PWM 0..255; igual al brillo manual probado.
+const uint16_t BRILLO_LLUVIA_MANUAL = 32; // Core 3.1.2: PWM 0..255 (~12,5%).
 
 
 // =============================
@@ -81,7 +93,7 @@ const unsigned long RAIN_BURST_PERIOD    = 5UL * 60UL * 1000UL;// Cada 5 min se 
 DHT dht(SENSOR, DHTTYPE);
 
 // Declaraciones adelantadas de funciones de control de LED de lluvia
-void actualizarLedRain(unsigned long ahora);
+void actualizarLedsClima(unsigned long ahora);
 void actualizarPatronLluvia();
 
 // Variables globales (ultima lectura valida con offsets)
@@ -114,19 +126,32 @@ float histHum[HOUR_POINTS];
 int   histCount = 0;  // cantidad de muestras válidas
 int   histIndex = 0;  // índice circular
 
-unsigned long lastHistMinute = 0;   // para el gráfico (1 minuto)
-unsigned long lastCsvSave    = 0;   // para el archivo CSV (5 minutos)
+struct MinutoHistorico {
+  uint32_t inicio = 0;
+  float sumaT = 0, sumaH = 0;
+  uint16_t muestras = 0;
 
-// =============================
-// ACUMULADORES ESTILO ESTACIÓN METEO
-// =============================
+  void reiniciar(uint32_t ahora) {
+    inicio = ahora;
+    sumaT = sumaH = 0;
+    muestras = 0;
+  }
 
-// Para promedio de 1 minuto (gráfico 1h)
-float minTempSum = 0;
-float minHumSum  = 0;
-uint16_t minCount = 0;
+  bool agregar(uint32_t ahora, float t, float h, float &mediaT, float &mediaH) {
+    sumaT += t;
+    sumaH += h;
+    ++muestras;
+    if (uint32_t(ahora - inicio) < HIST_MINUTE_INTERVAL) return false;
+    mediaT = sumaT / muestras;
+    mediaH = sumaH / muestras;
+    reiniciar(inicio + HIST_MINUTE_INTERVAL);
+    return true;
+  }
+};
 
-// Para promedio de 5 minutos (CSV)
+// SNTP puede habilitar el CSV en mitad de un minuto ya iniciado por la gráfica.
+MinutoHistorico minutoGrafica, minutoCsv;
+bool intervaloCsvActivo = false;
 float csvTempSum = 0;
 float csvHumSum  = 0;
 uint16_t csvCount = 0;
@@ -148,6 +173,8 @@ int conditionCodeApi = 0;
 RainCriterion rainCriterionApi = RainCriterion::None;
 time_t weatherLastSuccessTime = 0;
 uint32_t weatherObservedAt = 0;
+WeatherObservation::State estadoObservacion = WeatherObservation::State::Unverified;
+bool weatherQueryError = false;
 unsigned long weatherLastSuccessMillis = 0;
 bool weatherLastAttemptOk = false;
 RainForecast pronosticoApi;
@@ -192,7 +219,8 @@ WiFiEventHandler wifiDesconectadaDiag;
 WiFiEventHandler wifiIpv4Diag;
 WiFiEventHandler wifiDhcpDiag;
 
-// TLS se ejecuta de a una conexion y solo cuando no hay un cliente HTTP pendiente.
+// Con cola HTTP, conceder un turno externo tras un periodo de polling de /data.
+constexpr uint32_t EXTERNAL_MAX_HTTP_WAIT_MS = 2000;
 const unsigned long EXTERNAL_RETRY_MS = 30000UL;
 const uint16_t EXTERNAL_IO_TIMEOUT_MS = 5000;
 const time_t MIN_TLS_TIME = 1704067200; // 01/01/2024 UTC: control de plausibilidad
@@ -206,8 +234,14 @@ unsigned long ultimoIntentoTelegram = 0;
 unsigned long ultimoIntentoWeather = 0;
 unsigned long ultimoIntentoWifi = 0;
 
+time_t horaSincronizadaActual() {
+  if (!horaSincronizada) return 0;
+  const time_t instante = time(nullptr);
+  return instante >= MIN_TLS_TIME ? instante : 0;
+}
+
 bool horaValidaParaTLS() {
-  return horaSincronizada && time(nullptr) >= MIN_TLS_TIME;
+  return horaSincronizadaActual() != 0;
 }
 
 bool puedeIniciarTLS() {
@@ -226,6 +260,8 @@ void configurarTLS(WiFiClientSecure &client, const BearSSL::X509List &ca) {
 }
 
 #include "connection_diagnostics.h"
+#include "reset_diagnostics.h"
+ResetDiagnostics resetDiagnostics;
 
 // =============================
 // LOG EN SPIFFS (HASTA ~1 MES)
@@ -237,6 +273,7 @@ const char* LOG_TEMP_FILE = "/historial_clima.tmp";
 const char* LOG_BACKUP_FILE = "/historial_clima.bak";
 bool csvReady = false;
 bool csvReadable = false;
+WeatherCsv::StorageState csvStorageState = WeatherCsv::StorageState::Unconfirmed;
 char primeraFechaLegacy[11] = "";
 char ultimaFechaLegacy[11] = "";
 const unsigned long MAX_LOG_LINES = 8640UL; // 24 × 60 / 5 * 30
@@ -261,8 +298,7 @@ void registrarFechaCSV(const String &linea) {
 // =============================
 // HORA NTP (ARGENTINA GMT-3)
 // =============================
-String obtenerFechaHora() {
-  time_t now = time(nullptr);
+String obtenerFechaHora(time_t now) {
   struct tm* timeinfo = localtime(&now);
   if (!timeinfo) return "Sin hora";
 
@@ -275,6 +311,10 @@ String obtenerFechaHora() {
           timeinfo->tm_min,
           timeinfo->tm_sec);
   return String(buffer);
+}
+
+String obtenerFechaHora() {
+  return obtenerFechaHora(time(nullptr));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -319,7 +359,7 @@ bool enviarTelegram(const String &mensaje) {
   WiFiClientSecure client;
   configurarTLS(client, ca);
 
-  Serial.println("📡 Conectando a Telegram...");
+  Serial.println(F("📡 Conectando a Telegram..."));
 
   unsigned long inicioConexion = millis();
   DIAG_MARCAR_INTENTO_TG();
@@ -328,11 +368,14 @@ bool enviarTelegram(const String &mensaje) {
   if (!client.connect("api.telegram.org", 443)) {
     DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::ErrorConexion,
                 F("ERROR_CONEXION"), F("DNS/TCP/TLS fallido"));
-    Serial.printf("[Telegram] Conexion TLS rechazada/fallida (codigo %d).\n",
+    Serial.printf_P(PSTR("[Telegram] Conexion TLS rechazada/fallida (codigo %d).\n"),
                   client.getLastSSLError());
     return false;
   }
   DIAG_TLS_CONECTADA(ServicioDiag::Telegram, inicioConexion);
+  // CONNECTIVITY_ALERT_BEGIN
+  connectivity.externalSuccess(millis());
+  // CONNECTIVITY_ALERT_END
 
   String url = "/bot" + TELEGRAM_TOKEN +
                "/sendMessage?chat_id=" + CHAT_ID +
@@ -345,7 +388,7 @@ bool enviarTelegram(const String &mensaje) {
     "Connection: close\r\n\r\n"
   );
 
-  Serial.println("📨 Enviando mensaje a Telegram...");
+  Serial.println(F("📨 Enviando mensaje a Telegram..."));
 
   // Limitar longitud y tiempo total; no registrar respuestas remotas con posibles secretos.
   String line;
@@ -364,11 +407,11 @@ bool enviarTelegram(const String &mensaje) {
   if (enviado) {
     DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::Exito,
                 F("EXITO"), F("respuesta HTTP 200"));
-    Serial.println("[Telegram] Respuesta HTTP 200 recibida.");
+    Serial.println(F("[Telegram] Respuesta HTTP 200 recibida."));
   } else {
     DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::ErrorRespuesta,
                 F("ERROR_RESPUESTA"), F("sin confirmacion HTTP 200"));
-    Serial.println("[Telegram] Sin confirmacion HTTP 200; se reintentara.");
+    Serial.println(F("[Telegram] Sin confirmacion HTTP 200; se reintentara."));
   }
 
   client.stop();
@@ -427,9 +470,14 @@ bool leerDHT() {
 // =============================
 // INICIALIZAR LOG EN SPIFFS
 // =============================
-bool crearCabeceraCSV(const char *path) {
-  File f = SPIFFS.open(path, "w");
-  if (!f) return false;
+bool escribirCabeceraVaciaCSV(const char *path) {
+  const auto entry = CsvSpiffs::inspect(path);
+  if (entry.state != CsvSpiffs::State::Present || entry.bytes != 0) return false;
+  File f = SPIFFS.open(path, "r+");
+  // Un fstat fallido en el Core deja tanto el nombre como el tamaño a cero.
+  if (!f || !f.name() || strcmp(f.name(), path) != 0 || f.size() != 0) return false;
+  // El descriptor obtiene el final real independientemente del tamaño de stat.
+  if (!f.seek(0, SeekEnd) || f.position() != 0) return false;
   const size_t expected = strlen(WeatherCsv::HEADER) + 2;
   const bool ok = f.println(WeatherCsv::HEADER) == expected && f.getWriteError() == 0;
   f.flush();
@@ -438,98 +486,128 @@ bool crearCabeceraCSV(const char *path) {
   return ok && flushed;
 }
 
+bool crearCabeceraCSV(const char *path) {
+  return CsvSpiffs::createExclusive(path) && escribirCabeceraVaciaCSV(path);
+}
+
 bool cabeceraNuevaValida(const char *path) {
+  // El reemplazo que prepara rotarCSV consta exactamente de la cabecera y CRLF.
+  const size_t expected = sizeof(WeatherCsv::HEADER) - 1 + 2;
+  const auto entry = CsvSpiffs::inspect(path);
+  if (entry.state != CsvSpiffs::State::Present || entry.bytes != expected) return false;
   File f = SPIFFS.open(path, "r");
-  if (!f) return false;
-  char header[WeatherCsv::ROW_SIZE];
-  bool complete;
-  const bool ok = WeatherCsv::line(f, header, sizeof(header), complete) &&
-                  strcmp(header, WeatherCsv::HEADER) == 0;
-  f.close();
-  return ok;
-}
-
-bool recuperarRotacionCSV() {
-  if (SPIFFS.exists(LOG_BACKUP_FILE)) {
-    if (!SPIFFS.exists(LOG_FILE)) {
-      if (!SPIFFS.rename(LOG_BACKUP_FILE, LOG_FILE)) return false;
-    } else if (!cabeceraNuevaValida(LOG_FILE) || !SPIFFS.remove(LOG_BACKUP_FILE)) {
-      return false; // No elegir ni destruir un archivo de estado ambiguo.
-    }
+  if (!f || f.size() != expected) return false;
+  for (const char *p = WeatherCsv::HEADER; *p; ++p) {
+    if (f.read() != *p) return false;
   }
-  if (SPIFFS.exists(LOG_TEMP_FILE) && !SPIFFS.remove(LOG_TEMP_FILE)) return false;
-  return true;
+  return f.read() == '\r' && f.read() == '\n' && f.position() == expected && f.read() < 0;
 }
 
-bool rotarCSV() {
+bool prepararRotacionCSV() {
   // Preparar y verificar el reemplazo antes de apartar el archivo lleno.
-  if (SPIFFS.exists(LOG_BACKUP_FILE) || !crearCabeceraCSV(LOG_TEMP_FILE) ||
+  if (CsvSpiffs::inspect(LOG_BACKUP_FILE).state != CsvSpiffs::State::Missing ||
+      !crearCabeceraCSV(LOG_TEMP_FILE) ||
       !cabeceraNuevaValida(LOG_TEMP_FILE)) return false;
   if (!SPIFFS.rename(LOG_FILE, LOG_BACKUP_FILE)) return false;
   if (!SPIFFS.rename(LOG_TEMP_FILE, LOG_FILE)) {
     SPIFFS.rename(LOG_BACKUP_FILE, LOG_FILE);
     return false;
   }
-  if (!cabeceraNuevaValida(LOG_FILE)) return false;
-  const bool ok = SPIFFS.remove(LOG_BACKUP_FILE);
-  if (ok) {
-    logLines = 0;
-    memcpy(primeraFechaCSV, primeraFechaLegacy, sizeof(primeraFechaCSV));
-    memcpy(ultimaFechaCSV, ultimaFechaLegacy, sizeof(ultimaFechaCSV));
-  }
-  return ok;
+  return cabeceraNuevaValida(LOG_FILE);
 }
 
-// Solo lectura, una vez al arrancar. No reescribe ni migra el archivo anterior.
-bool resumirCSV(const char *path, bool legacy) {
-  File f = SPIFFS.open(path, "r");
-  if (!f) return false;
-  if (f.size() == 0) { f.close(); return legacy; }
-  char line[WeatherCsv::ROW_SIZE];
-  bool complete;
-  bool ok = WeatherCsv::line(f, line, sizeof(line), complete) &&
-      (legacy ? WeatherCsv::legacyHeader(line) : strcmp(line, WeatherCsv::HEADER) == 0);
-  while (ok && f.available()) {
-    ok = WeatherCsv::line(f, line, sizeof(line), complete) && WeatherCsv::columns(line, legacy);
-    if (ok) {
-      registrarFechaCSV(String(line));
-      if (!legacy) ++logLines;
+bool finalizarRotacionCSV() {
+  if (!SPIFFS.remove(LOG_BACKUP_FILE)) return false;
+  logLines = 0;
+  memcpy(primeraFechaCSV, primeraFechaLegacy, sizeof(primeraFechaCSV));
+  memcpy(ultimaFechaCSV, ultimaFechaLegacy, sizeof(ultimaFechaCSV));
+  return true;
+}
+
+bool rotarCSV() {
+  return prepararRotacionCSV() && finalizarRotacionCSV();
+}
+
+// El mismo análisis sirve al arranque y antes de emitir las cabeceras HTTP.
+bool resumirCSV(const char *path, CsvSpiffs::Entry entry, bool legacy, File &f, WeatherCsv::Summary &s) {
+  using WeatherCsv::Status;
+  if (entry.state == CsvSpiffs::State::Missing) return true;
+  s.status = Status::ReadError;
+  if (entry.state == CsvSpiffs::State::Present) {
+    f = SPIFFS.open(path, "r");
+    if (f && f.name() && strcmp(f.name(), path) == 0 && f.size() == entry.bytes &&
+        f.seek(0, SeekEnd) && f.position() == entry.bytes && f.seek(0, SeekSet)) {
+      s.status = WeatherCsv::scan(f, entry.bytes, legacy, s, [](const char *, size_t, bool) { return true; });
     }
-    yield();
   }
+  switch (s.status) {
+    case Status::BadHeader: Serial.printf_P(PSTR("[CSV] Cabecera incorrecta en %s.\n"), path); return false;
+    case Status::BadRow: Serial.printf_P(PSTR("[CSV] Fila invalida en %s.\n"), path); return false;
+    case Status::ReadError: Serial.printf_P(PSTR("[CSV] Error de lectura o metadatos en %s.\n"), path); return false;
+    default: return true;
+  }
+}
+
+void aplicarResumenCSV(const WeatherCsv::Summary &legacy, const WeatherCsv::Summary &active) {
+  memcpy(primeraFechaLegacy, legacy.first, sizeof(primeraFechaLegacy));
+  memcpy(ultimaFechaLegacy, legacy.last, sizeof(ultimaFechaLegacy));
+  memcpy(primeraFechaCSV, legacy.rows ? legacy.first : active.first, sizeof(primeraFechaCSV));
+  memcpy(ultimaFechaCSV, active.rows ? active.last : legacy.last, sizeof(ultimaFechaCSV));
+  logLines = active.rows;
+}
+
+bool prepararHistorialCSV() {
+  using CsvSpiffs::State;
+  const auto legacy = CsvSpiffs::inspect(LEGACY_LOG_FILE);
+  const auto active = CsvSpiffs::inspect(LOG_FILE);
+  const auto backup = CsvSpiffs::inspect(LOG_BACKUP_FILE);
+  const auto temp = CsvSpiffs::inspect(LOG_TEMP_FILE);
+  if (legacy.state == State::Error || active.state == State::Error ||
+      backup.state == State::Error || temp.state == State::Error) return false;
+  if (backup.state == State::Present && active.state == State::Present) {
+    Serial.println(F("[CSV] Activo y respaldo presentes; revisar ambos antes de continuar."));
+    return false;
+  }
+  if (temp.state == State::Present && !cabeceraNuevaValida(LOG_TEMP_FILE)) return false;
+  WeatherCsv::Summary anterior, actual;
+  File f;
+  if (!resumirCSV(LEGACY_LOG_FILE, legacy, true, f, anterior)) return false;
   f.close();
-  return ok;
+  const bool restaurar = backup.state == State::Present;
+  if (!resumirCSV(restaurar ? LOG_BACKUP_FILE : LOG_FILE, restaurar ? backup : active, false, f, actual)) return false;
+  f.close();
+  if (anterior.status == WeatherCsv::Status::Tail || actual.status == WeatherCsv::Status::Tail) {
+    if (!restaurar && temp.state == State::Missing && WeatherCsv::recoverable(anterior, actual)) {
+      aplicarResumenCSV(anterior, actual);
+      csvReadable = true;
+      Serial.println(F("[CSV] Ultima fila incompleta; /csv parcial, registro suspendido."));
+    } else Serial.println(F("[CSV] Cola sin prefijo recuperable o rotacion ambigua."));
+    return false;
+  }
+  aplicarResumenCSV(anterior, actual);
+  if (restaurar) {
+    if (actual.status != WeatherCsv::Status::Valid || !SPIFFS.rename(LOG_BACKUP_FILE, LOG_FILE)) return false;
+  } else if (active.state == State::Missing || actual.status == WeatherCsv::Status::Empty) {
+    if (temp.state == State::Present) return false;
+    const bool created = active.state == State::Missing ? crearCabeceraCSV(LOG_FILE) :
+                                                         escribirCabeceraVaciaCSV(LOG_FILE);
+    return created && cabeceraNuevaValida(LOG_FILE);
+  }
+  return temp.state == State::Missing || SPIFFS.remove(LOG_TEMP_FILE);
 }
 
 void iniciarLog() {
   reiniciarFechasCSV();
   logLines = 0;
   csvReadable = false;
-  const bool storageOk = recuperarRotacionCSV();
-  csvReady = true;
-  if (SPIFFS.exists(LEGACY_LOG_FILE)) {
-    csvReady = resumirCSV(LEGACY_LOG_FILE, true);
+  csvReady = prepararHistorialCSV();
+  csvReadable = csvReadable || csvReady;
+  if (!csvReadable) {
+    reiniciarFechasCSV();
+    logLines = 0;
   }
-  memcpy(primeraFechaLegacy, primeraFechaCSV, sizeof(primeraFechaLegacy));
-  memcpy(ultimaFechaLegacy, ultimaFechaCSV, sizeof(ultimaFechaLegacy));
-  if (!storageOk) {
-    csvReady = false;
-    Serial.println("[CSV] rotacion pendiente; archivos conservados.");
-    return;
-  }
-  if (!SPIFFS.exists(LOG_FILE)) {
-    csvReady = crearCabeceraCSV(LOG_FILE) && csvReady;
-  } else {
-    File current = SPIFFS.open(LOG_FILE, "r");
-    const bool empty = current && current.size() == 0;
-    current.close();
-    const bool currentOk = empty ? crearCabeceraCSV(LOG_FILE) : resumirCSV(LOG_FILE, false);
-    csvReady = currentOk && csvReady;
-  }
-  csvReadable = csvReady;
-  if (csvReady && logLines >= MAX_LOG_LINES) csvReady = rotarCSV();
-  Serial.printf("[CSV] registros nuevos=%lu, almacenamiento=%s\n", logLines,
-                csvReady ? "listo" : "no disponible; archivos conservados");
+  Serial.printf_P(PSTR("[CSV] registros nuevos=%lu, almacenamiento=%s\n"), logLines,
+                csvReady ? "listo" : (csvReadable ? "solo lectura parcial" : "no disponible; archivos conservados"));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -537,40 +615,109 @@ void iniciarLog() {
 // =============================
 // AGREGAR REGISTRO AL LOG
 // =============================
+bool verificarFilaCSV(size_t inicio, const char *fila, size_t longitud) {
+  File lectura = SPIFFS.open(LOG_FILE, "r");
+  if (!lectura) return false;
+  const size_t fin = lectura.size();
+  if (fin < inicio || fin - inicio != longitud || !lectura.seek(inicio, SeekSet)) return false;
+
+  uint8_t bloque[32];
+  size_t comparados = 0;
+  while (comparados < longitud) {
+    const size_t cantidad = std::min(sizeof(bloque), longitud - comparados);
+    if (lectura.read(bloque, cantidad) != static_cast<int>(cantidad) ||
+        memcmp(bloque, fila + comparados, cantidad) != 0) return false;
+    comparados += cantidad;
+  }
+  // Se comparó también el CRLF. Comprobar el final con el descriptor reabierto.
+  return lectura.position() == fin && lectura.read() < 0;
+}
+
+// Solo diagnóstico en RAM. No habilita escrituras ni modifica la política CSV.
+void informarAlmacenamientoCSV(WeatherCsv::StorageState estado, size_t disponibles, size_t requeridos) {
+  using WeatherCsv::StorageState;
+  if (estado == csvStorageState) return;
+  if (estado == StorageState::InfoError) {
+    Serial.println(F("[CSV] Error al consultar SPIFFS o informacion incoherente; muestra omitida."));
+  } else {
+    if (estado == StorageState::LowSpace) {
+      Serial.println(F("[CSV] Espacio insuficiente; muestra omitida, archivos conservados."));
+    } else if (csvStorageState == StorageState::Unconfirmed) {
+      Serial.println(F("[CSV] Registro normal; fila confirmada."));
+    } else {
+      Serial.println(F("[CSV] Registro reanudado; fila confirmada."));
+    }
+    Serial.printf_P(PSTR("[CSV] Espacio previo disponible=%lu B; requerido=%lu B (fila + bloque).\n"),
+                  static_cast<unsigned long>(disponibles), static_cast<unsigned long>(requeridos));
+  }
+  csvStorageState = estado;
+}
+
 void agregarRegistroLog(const String &fechaHora, float t, float h) {
   if (!spiffsOk || !csvReady) return;
+  // Al arrancar solo se recuperan datos. Si se restauró un archivo lleno,
+  // la rotación normal se reanuda al llegar la próxima muestra válida.
   char row[WeatherCsv::ROW_SIZE];
   const size_t length = WeatherCsv::row(row, sizeof(row), fechaHora.c_str(), t, h,
                                        tempApi, humApi, weatherLastSuccessTime);
   if (!length) return;
   FSInfo info;
-  if (!SPIFFS.info(info) || info.usedBytes > info.totalBytes ||
-      info.totalBytes - info.usedBytes < length + info.blockSize) {
-    Serial.println("[CSV] espacio insuficiente; archivos conservados.");
+  if (!SPIFFS.info(info) || info.usedBytes > info.totalBytes) {
+    informarAlmacenamientoCSV(WeatherCsv::StorageState::InfoError, 0, 0);
     return;
   }
-  File f = SPIFFS.open(LOG_FILE, "a");
+  const size_t disponibles = info.totalBytes - info.usedBytes;
+  const size_t requeridos = length + info.blockSize;
+  if (disponibles < requeridos) {
+    informarAlmacenamientoCSV(WeatherCsv::StorageState::LowSpace, disponibles, requeridos);
+    return;
+  }
+  const bool llenoAlArrancar = logLines >= MAX_LOG_LINES;
+  if (llenoAlArrancar) {
+    // Mantener el historial anterior en .bak hasta confirmar la primera fila nueva.
+    csvReady = false;
+    if (!prepararRotacionCSV()) {
+      Serial.println(F("[CSV] No se pudo preparar la rotacion; registro suspendido."));
+      return;
+    }
+    csvReadable = false;
+  }
+  File f = SPIFFS.open(LOG_FILE, "r+"); // Solo un activo existente; escribir desde el final comprobado.
   if (!f) {
-    Serial.println("No se pudo abrir log para escribir.");
+    Serial.println(F("No se pudo abrir log para escribir."));
+    return;
+  }
+  const size_t inicio = f.size();
+  if (inicio < sizeof(WeatherCsv::HEADER) || !f.seek(0, SeekEnd) || f.position() != inicio) {
+    csvReady = csvReadable = false;
+    Serial.println(F("[CSV] No se pudo comprobar el final del historial; registro suspendido."));
     return;
   }
   const size_t bytesEscritos = f.write(reinterpret_cast<const uint8_t *>(row), length);
   f.flush();
   const bool escrito = bytesEscritos == length && f.getWriteError() == 0;
   f.close();
-  if (!escrito) {
-    // Una escritura parcial no debe concatenarse con una muestra posterior.
+  if (!escrito || !verificarFilaCSV(inicio, row, length)) {
     csvReady = false;
     csvReadable = false;
-    Serial.println("[CSV] error de escritura; revisar archivo antes de continuar.");
+    Serial.println(escrito ? F("[CSV] Fallo al verificar la fila tras el cierre; registro suspendido.")
+                           : F("[CSV] Escritura incompleta o fallida; registro suspendido."));
     return;
+  }
+  if (llenoAlArrancar) {
+    if (!finalizarRotacionCSV()) {
+      Serial.println(F("[CSV] No se pudo finalizar la rotacion; revisar el respaldo."));
+      return;
+    }
+    csvReady = csvReadable = true;
   }
   ++logLines;
   registrarFechaCSV(fechaHora);
   if (logLines >= MAX_LOG_LINES) {
-    Serial.println("[CSV] limite del archivo nuevo alcanzado; rotando solo ese archivo.");
+    Serial.println(F("[CSV] limite del archivo nuevo alcanzado; rotando solo ese archivo."));
     csvReady = rotarCSV();
   }
+  if (csvReady) informarAlmacenamientoCSV(WeatherCsv::StorageState::Normal, disponibles, requeridos);
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -578,50 +725,30 @@ void agregarRegistroLog(const String &fechaHora, float t, float h) {
 // =============================
 // GUARDAR MUESTRA EN HISTORIAL
 // =============================
-void actualizarHistorial(float t, float h) {
-  unsigned long ahora = millis();
-
-  minTempSum += t;
-  minHumSum  += h;
-  minCount++;
-
-  if (ahora - lastHistMinute >= HIST_MINUTE_INTERVAL) {
-    lastHistMinute = ahora;
-
-    if (minCount > 0) {
-      float tMin = minTempSum / minCount;
-      float hMin = minHumSum  / minCount;
-
-      histTemp[histIndex] = tMin;
-      histHum[histIndex]  = hMin;
-
-      histIndex = (histIndex + 1) % HOUR_POINTS;
-      if (histCount < HOUR_POINTS) histCount++;
-
-      csvTempSum += tMin;
-      csvHumSum  += hMin;
-      csvCount++;
-
-      minTempSum = 0;
-      minHumSum  = 0;
-      minCount   = 0;
-    }
+void actualizarHistorial(float t, float h, uint32_t ahora, time_t horaMuestra) {
+  float mediaT, mediaH;
+  if (minutoGrafica.agregar(ahora, t, h, mediaT, mediaH)) {
+    histTemp[histIndex] = mediaT;
+    histHum[histIndex] = mediaH;
+    histIndex = (histIndex + 1) % HOUR_POINTS;
+    if (histCount < HOUR_POINTS) ++histCount;
   }
 
-  if (ahora - lastCsvSave >= CSV_SAVE_INTERVAL_MS) {
-    lastCsvSave = ahora;
-
-    if (csvCount > 0) {
-      float tCsv = csvTempSum / csvCount;
-      float hCsv = csvHumSum  / csvCount;
-
-      String fecha = obtenerFechaHora();
-      agregarRegistroLog(fecha, tCsv, hCsv);
-
-      csvTempSum = 0;
-      csvHumSum  = 0;
-      csvCount   = 0;
-    }
+  if (!horaMuestra) return;
+  if (!intervaloCsvActivo) {
+    minutoCsv.reiniciar(ahora);
+    csvTempSum = csvHumSum = 0;
+    csvCount = 0;
+    intervaloCsvActivo = true;
+  }
+  if (!minutoCsv.agregar(ahora, t, h, mediaT, mediaH)) return;
+  csvTempSum += mediaT;
+  csvHumSum += mediaH;
+  if (++csvCount == CSV_SAVE_INTERVAL_MS / HIST_MINUTE_INTERVAL) {
+    const String fecha = obtenerFechaHora(horaMuestra);
+    if (fecha.length() == 19) agregarRegistroLog(fecha, csvTempSum / csvCount, csvHumSum / csvCount);
+    csvTempSum = csvHumSum = 0;
+    csvCount = 0;
   }
 }
 
@@ -736,13 +863,13 @@ String faseIcono(int f) {
 // Ticker callbacks para patrón de lluvia
 // -----------------------------
 void IRAM_ATTR toggleRainLed() {
-  if (ledApi.manual() || !rainWindowActive) return;
+  if (ledApi.automaticBlocked() || !rainWindowActive) return;
   rainLedState = !rainLedState;
   analogWrite(LED_RAIN, rainLedState ? BRILLO_LLUVIA : 0);
 }
 
 void stopRainWindow() {
-  if (ledApi.manual()) return;
+  if (ledApi.automaticBlocked()) return;
   rainWindowActive = false;
   rainLedState = false;
   rainBlinkTicker.detach();
@@ -750,7 +877,7 @@ void stopRainWindow() {
 }
 
 void startRainWindow() {
-  if (ledApi.manual() || !rainPatternEnabled) return;
+  if (ledApi.automaticBlocked() || !rainPatternEnabled) return;
   rainWindowActive = true;
   rainLedState = false;
   analogWrite(LED_RAIN, 0);
@@ -764,7 +891,7 @@ void startRainWindow() {
 }
 
 void disableRainPattern() {
-  if (ledApi.manual()) return;
+  if (ledApi.automaticBlocked()) return;
   rainPatternEnabled = false;
   rainBurstTicker.detach();
   rainWindowEndTicker.detach();
@@ -773,7 +900,7 @@ void disableRainPattern() {
 }
 
 void enableRainPattern() {
-  if (ledApi.manual()) return;
+  if (ledApi.automaticBlocked()) return;
   rainPatternEnabled = true;
   startRainWindow();            // arranca inmediatamente la primera ráfaga
   rainBurstTicker.detach();
@@ -782,7 +909,7 @@ void enableRainPattern() {
 
 // Controla el patrón según lluvia actual / pronóstico / modo prueba
 void actualizarPatronLluvia() {
-  if (ledApi.manual()) return;
+  if (ledApi.automaticBlocked()) return;
   if (MODO_PRUEBA_LLUVIA) {
     disableRainPattern();
     rainLedState = true;
@@ -810,11 +937,6 @@ void actualizarPatronLluvia() {
   disableRainPattern();
 }
 
-// Mantener compatibilidad con llamadas existentes
-void actualizarLedRain(unsigned long /*ahora*/) {
-  actualizarPatronLluvia();
-}
-
 // Transiciones llamadas desde loop(), sin espera ni escritura en flash.
 void cambiarControlLluvia(bool manual, bool on) {
   rainBurstTicker.detach();
@@ -835,6 +957,41 @@ bool estadoLedLluvia() {
   return rainLedState;
 }
 
+// CONNECTIVITY_ALERT_BEGIN
+void parpadearAlertaRed() {
+  ledApi.tickConnectionAlert();
+}
+
+void atenderConectividad() {
+  connectivity.process(millis(), serviciosRedIniciados && !wifiProvisioning.portalActive(),
+      WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
+  static ConnectivityState previous = ConnectivityState::Starting;
+  const ConnectivityState state = connectivity.state();
+  if (state != previous) {
+    if (state == ConnectivityState::Online) {
+      if (previous == ConnectivityState::WifiLost || previous == ConnectivityState::ExternalLost)
+        Serial.println(F("[RED] Conexión restablecida"));
+      Serial.println(F("[RED] Internet disponible"));
+    } else if (state == ConnectivityState::WifiLost) {
+      Serial.println(F("[RED] Wi-Fi desconectado"));
+    } else if (state == ConnectivityState::ExternalLost) {
+      Serial.println(F("[RED] Sin conectividad externa"));
+    }
+    previous = state;
+  }
+  static bool active = false;
+  if (connectivity.alarm() != active) {
+    active = connectivity.alarm();
+    if (!active) {
+      connectivityTicker.detach();
+      actualizarLedsClima(millis()); // Preparar las salidas antes de liberar la alerta.
+    }
+    ledApi.connectionAlert(active);
+    if (active) connectivityTicker.attach_ms(500, parpadearAlertaRed);
+  }
+}
+// CONNECTIVITY_ALERT_END
+
 //-------------------------------------------------------------------------------------------------
 
 // =============================
@@ -849,12 +1006,19 @@ uint32_t horaParaPronostico() {
   return horaValidaParaTLS() ? static_cast<uint32_t>(time(nullptr)) : 0;
 }
 
-void actualizarPronosticoLluvia(unsigned long ahora) {
+void actualizarLedsClima(unsigned long ahora) {
+  const time_t epoch = horaSincronizadaActual();
+  estadoObservacion = WeatherObservation::classify(weatherObservedAt, epoch, MIN_TLS_TIME);
+  const bool vigente = estadoObservacion == WeatherObservation::State::Current;
+  ledApi.weather(vigente ? tempApi : NAN);
+  lluviaApi = vigente && rainCriterionApi == RainCriterion::Measured;
+
   estadoPronosticoApi = RainForecastState::Unavailable;
   if (weatherLastAttemptOk && ahora - weatherLastSuccessMillis < WEATHER_INTERVAL) {
-    estadoPronosticoApi = pronosticoApi.stateAt(horaParaPronostico());
+    estadoPronosticoApi = pronosticoApi.stateAt(static_cast<uint32_t>(epoch));
   }
   lluviaPronosticoApi = estadoPronosticoApi == RainForecastState::Rain;
+  actualizarPatronLluvia();
 }
 
 bool actualizarClimaApi() {
@@ -872,25 +1036,32 @@ bool actualizarClimaApi() {
   configurarTLS(client, ca);
   HTTPClient http;
 
-  String url = "https://api.weatherapi.com/v1/forecast.json?key=";
-  url += WEATHER_API_KEY;
-  url += "&q=";
-  url += WEATHER_CITY;
-  url += "&lang=es&aqi=no&days=2&hour_fields=time_epoch,will_it_rain,chance_of_rain,precip_mm";
+  {
+    // Core 3.1.2 copia host y URI en begin(); liberar la URL antes de TLS.
+    String url = F("https://api.weatherapi.com/v1/forecast.json?key=");
+    url += WEATHER_API_KEY;
+    url += F("&q=");
+    url += WEATHER_CITY;
+    url += F("&lang=es&aqi=no&days=2&hour_fields=time_epoch,will_it_rain,chance_of_rain,precip_mm");
 
-  Serial.println("[API] Consultando WeatherAPI (forecast + current)...");
+    Serial.println(F("[API] Consultando WeatherAPI (forecast + current)..."));
 
-  // IMPORTANTE: evitar chunked y problemas raros
-  http.useHTTP10(true);
-  http.setTimeout(EXTERNAL_IO_TIMEOUT_MS);
-  http.setReuse(false);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    // IMPORTANTE: evitar chunked y problemas raros
+    http.useHTTP10(true);
+    http.setTimeout(EXTERNAL_IO_TIMEOUT_MS);
+    http.setReuse(false);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
 
-  if (!http.begin(client, url)) {
-    DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::ErrorRespuesta,
-                F("ERROR_PREPARACION"), F("http.begin fallido; sin conexion"));
-    Serial.println("[API] Error en http.begin()");
-    return false;
+    // La operación es síncrona. Cualquier salida desde aquí es un fallo hasta
+    // publicar una respuesta completa. Un aplazamiento previo no cambia el resultado.
+    weatherQueryError = true;
+    if (!http.begin(client, url)) {
+      DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::ErrorRespuesta,
+                  F("ERROR_PREPARACION"), F("http.begin fallido; sin conexion"));
+      Serial.println(F("[API] Error en http.begin()"));
+      return false;
+    }
+
   }
 
   unsigned long inicioConexion = millis();
@@ -898,15 +1069,19 @@ bool actualizarClimaApi() {
   DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Intento,
               F("INTENTO"), F("HTTP GET HTTPS iniciado; DNS/TCP/TLS"));
   int httpCode = http.GET();
+  // CONNECTIVITY_ALERT_BEGIN
+  // Cualquier respuesta HTTP recibida sobre TLS validado demuestra acceso externo.
+  if (httpCode > 0) connectivity.externalSuccess(millis());
+  // CONNECTIVITY_ALERT_END
   DIAG_CABECERAS_WEATHER(httpCode, inicioConexion);
-  Serial.printf("[API] httpCode = %d\n", httpCode);
+  Serial.printf_P(PSTR("[API] httpCode = %d\n"), httpCode);
 
   if (httpCode != HTTP_CODE_OK) {
     DIAG_ESTADO(ServicioDiag::WeatherAPI,
                 httpCode < 0 ? EstadoDiag::ErrorConexion : EstadoDiag::ErrorRespuesta,
                 httpCode < 0 ? F("ERROR_CONEXION") : F("ERROR_RESPUESTA"),
                 F("HTTP GET sin codigo 200"));
-    Serial.printf("[API] Error HTTP: %d\n", httpCode);
+    Serial.printf_P(PSTR("[API] Error HTTP: %d\n"), httpCode);
     http.end();
     return false;
   }
@@ -927,11 +1102,11 @@ bool actualizarClimaApi() {
   WeatherJsonStatus status = readWeatherResponse<WiFiClient, WeatherJsonClock>(
       *stream, http.getSize(), 3000, readings, bytesRead, espacioPronostico ? horaParaPronostico() : 0);
   http.end();
-  Serial.printf("[API] bytes procesados = %u\n", static_cast<unsigned>(bytesRead));
+  Serial.printf_P(PSTR("[API] bytes procesados = %u\n"), static_cast<unsigned>(bytesRead));
   if (status != WeatherJsonStatus::Ok) {
     DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::ErrorRespuesta,
                 F("ERROR_RESPUESTA"), F("JSON incompleto o invalido"));
-    Serial.printf("[API] Respuesta descartada (estado JSON %u); se conserva el clima anterior.\n",
+    Serial.printf_P(PSTR("[API] Respuesta descartada (estado JSON %u); se conserva el clima anterior.\n"),
                   static_cast<unsigned>(status));
     return false;
   }
@@ -943,35 +1118,32 @@ bool actualizarClimaApi() {
   weatherObservedAt = readings.observedAt;
   weatherLastSuccessMillis = millis();
   weatherLastAttemptOk = true;
+  weatherQueryError = false;
   const RainCriterion criterioActual = currentRainCriterion(readings.currentPrecip, readings.conditionCode);
   precipApi = readings.currentPrecip;
   conditionCodeApi = readings.conditionCode;
   rainCriterionApi = criterioActual;
-  lluviaApi = criterioActual == RainCriterion::Measured;
   pronosticoApi = readings.forecast;
-  actualizarPronosticoLluvia(millis());
+  actualizarLedsClima(millis());
 
-  Serial.printf("[API] Temp API = %.1f C\n", tempApi);
-  Serial.printf("[API] Precip_mm (actual) = %.2f\n", readings.currentPrecip);
-  Serial.printf("[API] umbral cumplido = %s | codigo lluvia presente = %s\n",
+  Serial.printf_P(PSTR("[API] Temp API = %.1f C\n"), tempApi);
+  Serial.printf_P(PSTR("[API] Precip_mm (actual) = %.2f\n"), readings.currentPrecip);
+  Serial.printf_P(PSTR("[API] umbral cumplido = %s | codigo lluvia presente = %s\n"),
                 readings.currentPrecip >= RAIN_THRESHOLD_MM ? "SI" : "NO",
                 isCurrentRainCode(readings.conditionCode) ? "SI" : "NO");
-  Serial.printf("[API] condition.code = %d | criterio actual = %s (umbral %.2f mm)\n", readings.conditionCode,
+  Serial.printf_P(PSTR("[API] condition.code = %d | criterio actual = %s (umbral %.2f mm)\n"), readings.conditionCode,
                 criterioActual == RainCriterion::Measured ? "precipitacion y codigo confirman lluvia" :
                 criterioActual == RainCriterion::Unconfirmed ? "precipitacion sin codigo de lluvia presente" :
                 criterioActual == RainCriterion::BelowThreshold ? "precipitacion bajo umbral" :
                 criterioActual == RainCriterion::Condition ? "codigo lluvia bajo umbral" : "sin indicio actual",
                 RAIN_THRESHOLD_MM);
-  Serial.printf("[API] lluvia actual para D7 = %s | pronostico 3 h = %s\n",
+  Serial.printf_P(PSTR("[API] lluvia actual para D7 = %s | pronostico 3 h = %s\n"),
                 lluviaApi ? "SI" : "NO", lluviaPronosticoApi ? "SI" :
                 estadoPronosticoApi == RainForecastState::Dry ? "NO" : "NO DISPONIBLE");
-  actualizarPatronLluvia();
-  Serial.printf("[API] D7 = %s | modo = %s | patron = %s | ultima consulta = OK\n",
+  Serial.printf_P(PSTR("[API] D7 = %s | modo = %s | patron = %s | ultima consulta = OK\n"),
                 rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO",
                 rainPatternEnabled ? "PRONOSTICO" : lluviaApi ? "LLUVIA ACTUAL" : "APAGADO");
 
-  // --------- LED DE TEMPERATURA ----------
-  ledApi.weather(tempApi);
   DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Exito,
               F("EXITO"), F("HTTP 200 y JSON valido"));
   return true;
@@ -980,10 +1152,12 @@ bool actualizarClimaApi() {
 // ============================= Fin de actualizarClimaApi() ======================================
 
 // Sin espera de NTP en loop(): el callback del core habilita TLS cuando llega la hora.
-// Cada llamada ejecuta como maximo una operacion externa, sin conexiones TLS simultaneas.
-void atenderServiciosExternos() {
-  if (!serviciosRedIniciados || wifiProvisioning.portalActive()) return;
-  unsigned long ahora = millis();
+// Devuelve true si consumio el turno. loop() ya excluyo el portal y atendio el DHT.
+bool atenderServiciosExternos(bool httpPendiente) {
+  static bool esperandoTurno = false;
+  static uint32_t desdeEspera = 0;
+  static bool ultimoFueTelegram = false;
+  const uint32_t ahora = millis();
   bool telegramPendiente = avisoInicioPendiente || alertaPendiente.length() > 0;
   bool weatherPendiente = climaInicialPendiente || ahora - lastWeatherCheck >= WEATHER_INTERVAL;
   DIAG_WEATHER_PERIODICO(ahora);
@@ -1001,7 +1175,8 @@ void atenderServiciosExternos() {
       DIAG_RECONEXION_WIFI();
       WiFi.reconnect();
     }
-    return;
+    esperandoTurno = false;
+    return false;
   }
   if (!horaValidaParaTLS()) {
     if (telegramPendiente) {
@@ -1012,22 +1187,52 @@ void atenderServiciosExternos() {
       DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Ntp,
                   F("APLAZADA"), F("hora NTP no valida"));
     }
-    return;
+    esperandoTurno = false;
+    return false;
   }
 
-  if (telegramPendiente && intentoTelegramRealizado &&
-      ahora - ultimoIntentoTelegram < EXTERNAL_RETRY_MS) {
+  const bool telegramListo = telegramPendiente &&
+      (!intentoTelegramRealizado || ahora - ultimoIntentoTelegram >= EXTERNAL_RETRY_MS);
+  const bool weatherListo = weatherPendiente && !rainWindowActive &&
+      (!intentoWeatherRealizado || ahora - ultimoIntentoWeather >= EXTERNAL_RETRY_MS);
+  if (telegramPendiente && !telegramListo) {
     DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::Reintento,
                 F("APLAZADA"), F("esperando intervalo de reintento 30000 ms"));
   }
+  if (weatherPendiente && rainWindowActive) {
+    DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Lluvia,
+                F("APLAZADA"), F("ventana del LED de lluvia activa"));
+  } else if (weatherPendiente && !weatherListo) {
+    DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Reintento,
+                F("APLAZADA"), F("esperando intervalo de reintento 30000 ms"));
+  }
+  if (!telegramListo && !weatherListo) {
+    esperandoTurno = false;
+    return false;
+  }
 
-  if (telegramPendiente &&
-      (!intentoTelegramRealizado || ahora - ultimoIntentoTelegram >= EXTERNAL_RETRY_MS)) {
-    if (weatherPendiente && !rainWindowActive &&
-        (!intentoWeatherRealizado || ahora - ultimoIntentoWeather >= EXTERNAL_RETRY_MS)) {
-      DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Prioridad,
-                  F("APLAZADA"), F("turno de Telegram"));
+  const bool turnoTelegram = telegramListo && (!weatherListo || !ultimoFueTelegram);
+  if (httpPendiente) {
+    if (!esperandoTurno) {
+      desdeEspera = ahora;
+      esperandoTurno = true;
     }
+    if (ahora - desdeEspera < EXTERNAL_MAX_HTTP_WAIT_MS) {
+      DIAG_ESTADO(turnoTelegram ? ServicioDiag::Telegram : ServicioDiag::WeatherAPI,
+                  EstadoDiag::HttpLocal, F("APLAZADA"), F("cliente HTTP local en atencion"));
+      return false;
+    }
+  }
+  esperandoTurno = false;
+  if (telegramListo && weatherListo) {
+    DIAG_ESTADO(turnoTelegram ? ServicioDiag::WeatherAPI : ServicioDiag::Telegram,
+                EstadoDiag::Prioridad, F("APLAZADA"),
+                turnoTelegram ? F("turno de Telegram") : F("turno de WeatherAPI"));
+  }
+  // Un Ticker puede abrir la rafaga mientras se emiten los diagnosticos.
+  if (!turnoTelegram && rainWindowActive) return false;
+  ultimoFueTelegram = turnoTelegram;
+  if (turnoTelegram) {
     intentoTelegramRealizado = true;
     ultimoIntentoTelegram = ahora;
     DIAG_REINICIAR_INTENTO_TG();
@@ -1047,20 +1252,7 @@ void atenderServiciosExternos() {
       DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::Pendiente,
                   F("PENDIENTE"), F("reintento de Telegram"));
     }
-    return;
-  }
-
-  if (weatherPendiente && rainWindowActive) {
-    DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Lluvia,
-                F("APLAZADA"), F("ventana del LED de lluvia activa"));
-  } else if (weatherPendiente && intentoWeatherRealizado &&
-             ahora - ultimoIntentoWeather < EXTERNAL_RETRY_MS) {
-    DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Reintento,
-                F("APLAZADA"), F("esperando intervalo de reintento 30000 ms"));
-  }
-  if (!rainWindowActive &&
-      (climaInicialPendiente || ahora - lastWeatherCheck >= WEATHER_INTERVAL) &&
-      (!intentoWeatherRealizado || ahora - ultimoIntentoWeather >= EXTERNAL_RETRY_MS)) {
+  } else {
     intentoWeatherRealizado = true;
     ultimoIntentoWeather = ahora;
     lastWeatherCheck = ahora;
@@ -1069,9 +1261,8 @@ void atenderServiciosExternos() {
     unsigned long inicioOperacion = millis();
     bool actualizado = actualizarClimaApi();
     if (!actualizado) {
-      actualizarPronosticoLluvia(millis());
-      actualizarPatronLluvia();
-      Serial.printf("[API] D7 = %s | modo = %s | ultima consulta = ERROR; se conserva el ultimo clima valido\n",
+      actualizarLedsClima(millis());
+      Serial.printf_P(PSTR("[API] D7 = %s | modo = %s | ultima consulta = ERROR; se conserva el ultimo clima valido\n"),
                     rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO");
     }
     if (actualizado) climaInicialPendiente = false;
@@ -1083,6 +1274,7 @@ void atenderServiciosExternos() {
                   F("reintento inicial") : F("siguiente consulta periodica"));
     }
   }
+  return true;
 }
 
 // =============================
@@ -1111,6 +1303,14 @@ void obtenerFechasCSV(String &primera, String &ultima) {
 // =============================
 void setup() {
   Serial.begin(115200);
+  {
+    const String reason = ESP.getResetReason();
+    resetDiagnostics.capture(reason.c_str());
+    Serial.print(F("[ARRANQUE] resetReason="));
+    Serial.println(reason);
+  }
+  Serial.print(F("[ARRANQUE] resetInfo="));
+  Serial.println(ESP.getResetInfo());
   WifiProvisioning::memory(F("ARRANQUE"));
   dht.begin();
 
@@ -1151,13 +1351,19 @@ void setup() {
     histHum[i]  = NAN;
   }
 
-  if (SPIFFS.begin()) {
+  // Tambien una particion nueva requiere inicializacion explicita fuera de este arranque.
+  // Fallar sin montar si el core no acepta deshabilitar el autoformateo.
+  SPIFFSConfig spiffsConfig(false);
+  if (SPIFFS.setConfig(spiffsConfig) && SPIFFS.begin()) {
     spiffsOk = true;
-    Serial.println("SPIFFS montado correctamente.");
+    Serial.println(F("SPIFFS montado correctamente."));
     iniciarLog();
   } else {
     spiffsOk = false;
-    Serial.println("❌ Error montando SPIFFS.");
+    csvReady = false;
+    csvReadable = false;
+    Serial.println(F("[SPIFFS] Error de configuracion o montaje; sin formatear. Historial deshabilitado."));
+    Serial.println(F("[SPIFFS] Si la particion es nueva, requiere inicializacion explicita. El sistema continua."));
   }
 
   // HTTP y NTP se inician desde loop() al obtener IPv4 y cerrar el portal.
@@ -1173,10 +1379,12 @@ void setup() {
 // =============================
 // LOOP PRINCIPAL
 // =============================
+// Mantener los buffers del servidor fuera de la pila de las operaciones HTTPS.
+static void atenderClienteHTTP() __attribute__((noinline));
+
 void imprimirClimaExterior(Print &output) {
   bool valid = weatherLastSuccessTime > 0 && isfinite(tempApi) && isfinite(humApi);
-  bool stale = valid && (!weatherLastAttemptOk ||
-      millis() - weatherLastSuccessMillis > WEATHER_INTERVAL);
+  const bool stale = valid && estadoObservacion != WeatherObservation::State::Current;
   char updated[20] = {};
   if (valid) {
     struct tm *date = localtime(&weatherLastSuccessTime);
@@ -1184,11 +1392,11 @@ void imprimirClimaExterior(Print &output) {
   }
   // WEATHER_OBSERVATION_BEGIN
   char observed[12] = {};
-  if (valid && weatherObservedAt != 0) {
+  if (valid && estadoObservacion != WeatherObservation::State::Unverified) {
     const time_t now = time(nullptr);
     const time_t observationTime = static_cast<time_t>(weatherObservedAt);
     const struct tm *today = localtime(&now);
-    if (today && observationTime > 0 && observationTime <= now) {
+    if (today) {
       const int year = today->tm_year;
       const int day = today->tm_yday;
       const struct tm *observation = localtime(&observationTime);
@@ -1224,18 +1432,26 @@ void imprimirClimaExterior(Print &output) {
   }
   // WEATHER_OBSERVATION_END
   output.print(",\"stale\":");
-  output.print(stale ? "true}" : "false}");
+  output.print(stale ? "true" : "false");
+  output.print(F(",\"observationStatus\":\""));
+  output.print(estadoObservacion == WeatherObservation::State::Current ? F("current") :
+               estadoObservacion == WeatherObservation::State::Old ? F("old") : F("unverified"));
+  output.print(F("\",\"queryError\":"));
+  output.print(weatherQueryError ? "true}" : "false}");
 }
 
 void imprimirContextoLed(Print &output) {
   const bool valid = weatherLastSuccessTime > 0 && isfinite(tempApi) && isfinite(humApi);
   const bool manual = ledApi.manual();
+  const bool connectionAlert = !manual && ledApi.automaticBlocked();
   output.print(",\"ledContext\":{\"d6\":\"");
-  output.print(manual ? "manual" : !valid ? "unavailable" :
+  const bool usable = valid && estadoObservacion == WeatherObservation::State::Current;
+  output.print(manual ? "manual" : connectionAlert ? "connection_alert" : !usable ? "unavailable" :
                ledApi.automaticOn() ? "hot" : "normal");
   output.print("\",\"d7\":\"");
-  output.print(manual ? "manual" : MODO_PRUEBA_LLUVIA ? "test" : !valid ? "unavailable" :
+  output.print(manual ? "manual" : connectionAlert ? "connection_alert" : MODO_PRUEBA_LLUVIA ? "test" : !valid ? "unavailable" :
                lluviaApi ? "rain" : lluviaPronosticoApi ? "forecast" :
+               !usable ? "unavailable" :
                rainCriterionApi == RainCriterion::Unconfirmed ? "rain_unconfirmed" :
                estadoPronosticoApi == RainForecastState::Unavailable ? "forecast_unavailable" :
                rainCriterionApi == RainCriterion::BelowThreshold ||
@@ -1271,24 +1487,35 @@ void loop() {
   unsigned long ahora = millis();
   DIAG_OBSERVAR_NTP();
   DIAG_OBSERVAR_WIFI();
+  // CONNECTIVITY_ALERT_BEGIN
+  atenderConectividad();
+  // CONNECTIVITY_ALERT_END
 
 // 1) SIEMPRE: actualizar LED de lluvia primero (rápido, sin bloqueos)
-  actualizarPronosticoLluvia(ahora);
-  actualizarLedRain(ahora);
+  actualizarLedsClima(ahora);
 
 // 2) Lectura DHT + alerta
   if (ahora - lastRead > READ_INTERVAL_MS) {
     lastRead = ahora;
     PERF_DHT_ATTEMPT();
 
-    if (leerDHT()) {
+    // Una sincronización durante la lectura habilita el CSV desde la muestra siguiente.
+    const time_t horaMuestra = horaSincronizadaActual();
+    const bool lecturaValida = leerDHT();
+    const uint32_t muestraMs = millis();
+    if (!localAverage.fresh(muestraMs)) {
+      minutoGrafica.reiniciar(muestraMs);
+      intervaloCsvActivo = false;
+    }
+    if (!horaMuestra) intervaloCsvActivo = false;
+    if (lecturaValida) {
       float tUso = isnan(tempFiltrada) ? TEMPERATURA : tempFiltrada;
       float hUso = isnan(humFiltrada)  ? HUMEDAD     : humFiltrada;
-      localAverage.add(millis(), tUso, hUso);
+      localAverage.add(muestraMs, tUso, hUso);
 
-      Serial.printf("Temp (filtrada): %.1f C | Hum (filtrada): %.0f %%\n", tUso, hUso);
+      Serial.printf_P(PSTR("Temp (filtrada): %.1f C | Hum (filtrada): %.0f %%\n"), tUso, hUso);
 
-      actualizarHistorial(tUso, hUso);
+      actualizarHistorial(tUso, hUso, muestraMs, horaMuestra);
 
       if (tUso >= ALERTA_TEMP &&
           (lastAlert == 0 || (ahora - lastAlert > ALERT_INTERVAL))) {
@@ -1318,39 +1545,47 @@ void loop() {
   httpClients.expire(millis());
   // HTTP_CLIENTS_END
   if (!serviciosRedIniciados || wifiProvisioning.portalActive()) return;
-  WiFiClient client = server.available();
-  if (!client) {
-    atenderServiciosExternos();
-    return;
-  }
-  PERF_HTTP_REQUEST();
-  DIAG_CLIENTE_HTTP(millis());
+  // Inspeccionar la cola sin retirar el cliente mientras se decide el turno.
+  const bool httpPendiente = server.hasClient();
+  if (atenderServiciosExternos(httpPendiente) || !httpPendiente) return;
+  atenderClienteHTTP();
+}
 
-  unsigned long timeout = millis();
-  while (!client.available()) {
-    if (millis() - timeout > 500) {
-      PERF_HTTP_PHASE(Cierre);
-      client.stop();
-      return;
-    }
-    // Mantener parpadeo responsivo mientras esperamos datos del cliente
-    actualizarLedRain(millis());
-    delay(1);
-  }
+static void atenderClienteHTTP() {
+  WiFiClient client = server.available();
+  if (!client) return;
+  const uint32_t receptionStarted = millis();
+  PERF_HTTP_REQUEST();
 
   PERF_HTTP_PHASE(Recepcion);
-  String requestLine = client.readStringUntil('\r');
-  client.read(); // '\n'
-
-  while (client.available()) {
-    String header = client.readStringUntil('\r');
-    client.read();
-    if (header.length() == 1) break;
+  char requestLine[HttpRequest::MAX_REQUEST_BYTES + 1];
+  int clearStatus = 0;
+  {
+    CsvClearAuth::Headers clearHeaders;
+    const int error = HttpRequest::receive(client, receptionStarted, requestLine,
+        [&](const char *name, const char *value) {
+          if (CsvClearAuth::isRequest(requestLine)) clearHeaders.add(name, value);
+        });
+    if (error) {
+      PERF_HTTP_PHASE(Respuesta);
+      if (client.connected()) {
+        client.setTimeout(50);
+        client.print(HttpRequest::errorResponse(error));
+      }
+      PERF_HTTP_PHASE(Cierre);
+      client.stop(50);
+      return;
+    }
+    if (CsvClearAuth::isRequest(requestLine))
+      clearStatus = clearHeaders.authorize(requestLine, CSV_CLEAR_PASSWORD);
   }
 
   PERF_HTTP_PHASE(Preparacion);
   // LED_CONTROL_BEGIN
-  if (ledApi.handleRequest(requestLine.c_str(), client)) {
+  // La recepción HTTP puede haber cruzado el vencimiento. Refrescar también
+  // antes del PUT que restituye el automático y del GET que publica sus salidas.
+  actualizarLedsClima(millis());
+  if (ledApi.handleRequest(requestLine, client)) {
     PERF_HTTP_ROUTE(F("/led"));
     PERF_HTTP_PHASE(Cierre);
     client.stop();
@@ -1358,7 +1593,7 @@ void loop() {
   }
   // LED_CONTROL_END
   // /data
-  if (HttpActiveClients::isDataRequest(requestLine.c_str())) {
+  if (HttpActiveClients::isDataRequest(requestLine)) {
     PERF_HTTP_ROUTE(F("/data"));
     // HTTP_CLIENTS_BEGIN
     httpClients.record(static_cast<uint32_t>(client.remoteIP()), millis());
@@ -1375,9 +1610,14 @@ void loop() {
     client.println();
 
     client.print("{\"temp\":");
-    client.print(tOut, 1);
+    const bool sensorValid = localAverage.fresh(millis());
+    if (sensorValid) client.print(tOut, 1); else client.print("null");
     client.print(",\"hum\":");
-    client.print(hOut, 0);
+    if (sensorValid) client.print(hOut, 0); else client.print("null");
+    client.print(",\"sampleId\":");
+    if (localAverage.hasSample()) client.print(localAverage.sampleId()); else client.print("null");
+    client.print(",\"sampleAge\":");
+    if (localAverage.hasSample()) client.print(localAverage.sampleAge(millis())); else client.print("null");
     float avgT, avgH;
     bool avgValid = localAverage.get(millis(), avgT, avgH);
     client.print(",\"tempAvg\":");
@@ -1385,13 +1625,13 @@ void loop() {
     client.print(",\"humAvg\":");
     if (avgValid) client.print(avgH, 0); else client.print("null");
     client.print(",\"tmin\":");
-    client.print(tempMin, 1);
+    if (localAverage.hasSample()) client.print(tempMin, 1); else client.print("null");
     client.print(",\"tmax\":");
-    client.print(tempMax, 1);
+    if (localAverage.hasSample()) client.print(tempMax, 1); else client.print("null");
     client.print(",\"hmin\":");
-    client.print(humMin, 0);
+    if (localAverage.hasSample()) client.print(humMin, 0); else client.print("null");
     client.print(",\"hmax\":");
-    client.print(humMax, 0);
+    if (localAverage.hasSample()) client.print(humMax, 0); else client.print("null");
     client.print(",\"time\":\"");
     client.print(fechaHora);
     client.print("\",\"hcount\":");
@@ -1438,6 +1678,8 @@ void loop() {
     ledApi.printState(client);
     imprimirContextoLed(client);
     // LED_CONTROL_END
+    client.print(F(",\"diagnostics\":"));
+    resetDiagnostics.printState(client, millis(), ESP);
     client.println("}");
 
     PERF_HTTP_PHASE(Cierre);
@@ -1446,63 +1688,83 @@ void loop() {
   }
 
   // /csv
-  if (requestLine.startsWith("GET /csv ")) {
+  if (strncmp(requestLine, "GET /csv ", 9) == 0) {
     PERF_HTTP_ROUTE(F("/csv"));
-    if (!spiffsOk || !csvReadable || SPIFFS.exists(LOG_BACKUP_FILE) || !SPIFFS.exists(LOG_FILE)) {
+    File legacy, active;
+    WeatherCsv::Summary anterior, actual;
+    const bool archivos = spiffsOk &&
+        CsvSpiffs::inspect(LOG_BACKUP_FILE).state == CsvSpiffs::State::Missing &&
+        CsvSpiffs::inspect(LOG_TEMP_FILE).state == CsvSpiffs::State::Missing &&
+        resumirCSV(LEGACY_LOG_FILE, CsvSpiffs::inspect(LEGACY_LOG_FILE), true, legacy, anterior) &&
+        resumirCSV(LOG_FILE, CsvSpiffs::inspect(LOG_FILE), false, active, actual);
+    const bool cola = anterior.status == WeatherCsv::Status::Tail || actual.status == WeatherCsv::Status::Tail;
+    const bool parcial = archivos && cola && WeatherCsv::recoverable(anterior, actual);
+    const bool completo = archivos && !cola && csvReadable && actual.status == WeatherCsv::Status::Valid;
+    if ((!completo && !parcial) || (anterior.end && !legacy.seek(0, SeekSet)) ||
+        (actual.end && !active.seek(0, SeekSet))) {
+      if (csvReady) Serial.println(F("[CSV] No se pudo verificar el historial; registro suspendido."));
+      csvReady = false;
       PERF_HTTP_PHASE(Respuesta);
-      client.println("HTTP/1.1 500 Internal Server Error");
-      client.println("Content-Type: text/plain");
-      client.println("Connection: close");
+      client.println(F("HTTP/1.1 500 Internal Server Error"));
+      client.println(F("Content-Type: text/plain"));
+      client.println(F("Connection: close"));
       client.println();
-      client.println("Log no disponible");
+      client.println(F("No se pudo verificar el historial CSV"));
       PERF_HTTP_PHASE(Cierre);
       client.stop();
       return;
     }
-
-    File f = SPIFFS.open(LOG_FILE, "r");
-    const bool legacyExists = SPIFFS.exists(LEGACY_LOG_FILE);
-    File legacy;
-    if (legacyExists) legacy = SPIFFS.open(LEGACY_LOG_FILE, "r");
-    const bool hasLegacy = legacy && legacy.size() > 0;
-    char header[WeatherCsv::ROW_SIZE];
-    bool complete;
-    bool ok = f && WeatherCsv::line(f, header, sizeof(header), complete) &&
-              strcmp(header, WeatherCsv::HEADER) == 0;
-    if (legacyExists && !legacy) ok = false;
-    if (hasLegacy) ok = legacy && WeatherCsv::line(legacy, header, sizeof(header), complete) &&
-                        WeatherCsv::legacyHeader(header) && ok;
-    if (!ok) {
-      f.close(); legacy.close();
-      PERF_HTTP_PHASE(Respuesta);
-      client.println("HTTP/1.1 500 Internal Server Error");
-      client.println("Content-Type: text/plain");
-      client.println("Connection: close");
-      client.println();
-      client.println("No se pudo abrir el historial CSV");
-      PERF_HTTP_PHASE(Cierre);
-      client.stop();
-      return;
+    if (parcial) {
+      if (csvReady || !csvReadable) Serial.println(F("[CSV] Ultima fila incompleta; descarga parcial, registro suspendido."));
+      csvReady = false;
+      csvReadable = true;
+      aplicarResumenCSV(anterior, actual);
     }
     PERF_HTTP_PHASE(Respuesta);
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/csv; charset=utf-8");
-    client.println("Content-Disposition: attachment; filename=\"" + obtenerNombreCSV() + "\"");
-    client.println("Connection: close");
+    client.println(F("HTTP/1.1 200 OK"));
+    client.println(F("Content-Type: text/csv; charset=utf-8"));
+    if (parcial) client.println(F("X-CSV-Estado: parcial"));
+    client.print(F("Content-Disposition: attachment; filename=\""));
+    if (parcial) client.print(F("parcial_"));
+    client.println(obtenerNombreCSV() + "\"");
+    const size_t longitud = sizeof(WeatherCsv::HEADER) - 1 + 2 + anterior.wireBytes + actual.wireBytes;
+    client.print(F("Content-Length: "));
+    client.println(longitud);
+    client.println(F("Connection: close"));
     client.println();
-    client.println(WeatherCsv::HEADER);
-    if (hasLegacy) ok = WeatherCsv::exportRows(legacy, client, true);
-    if (ok) ok = WeatherCsv::exportRows(f, client, false);
-    if (!ok) Serial.println("[CSV] descarga incompleta; verificar archivo o conexion.");
-    f.close(); legacy.close();
+    WeatherCsv::ExportBuffer<decltype(client)> salida(client, longitud);
+    auto emitir = [&](const char *line, size_t n, bool antiguo) {
+      return salida.append(line, n) && salida.append(antiguo ? ",,,\r\n" : "\r\n", antiguo ? 5 : 2);
+    };
+    auto enviar = [&](File &f, const WeatherCsv::Summary &resumen, bool antiguo) {
+      if (!resumen.end) return true;
+      WeatherCsv::Summary enviado;
+      return WeatherCsv::scan(f, resumen.end, antiguo, enviado, emitir) == WeatherCsv::Status::Valid &&
+             enviado.wireBytes == resumen.wireBytes;
+    };
+    if (!salida.append(WeatherCsv::HEADER, sizeof(WeatherCsv::HEADER) - 1) || !salida.append("\r\n", 2) ||
+        !enviar(legacy, anterior, true) || !enviar(active, actual, false) || salida.remaining || !salida.flush()) {
+      if (salida.sendFailed) Serial.println(F("[CSV] Transferencia interrumpida por el cliente."));
+      else {
+        csvReady = false;
+        Serial.println(F("[CSV] Error al releer el historial; descarga incompleta y registro suspendido."));
+      }
+    }
     PERF_HTTP_PHASE(Cierre);
     client.stop();
     return;
   }
 
   // /clearcsv
-  if (requestLine.startsWith("GET /clearcsv ")) {
+  if (clearStatus != 0) {
     PERF_HTTP_ROUTE(F("/clearcsv"));
+    if (clearStatus != 200 || !spiffsOk) {
+      PERF_HTTP_PHASE(Respuesta);
+      CsvClearAuth::reject(client, clearStatus != 200 ? clearStatus : 503);
+      PERF_HTTP_PHASE(Cierre);
+      client.stop();
+      return;
+    }
     bool reiniciado = spiffsOk;
     if (reiniciado && SPIFFS.exists(LEGACY_LOG_FILE)) reiniciado = SPIFFS.remove(LEGACY_LOG_FILE);
     if (reiniciado && SPIFFS.exists(LOG_FILE)) reiniciado = SPIFFS.remove(LOG_FILE);
@@ -1524,7 +1786,7 @@ void loop() {
   }
 
   // /csvinfo
-  if (requestLine.startsWith("GET /csvinfo ")) {
+  if (strncmp(requestLine, "GET /csvinfo ", 13) == 0) {
     PERF_HTTP_ROUTE(F("/csvinfo"));
     String f1, f2;
     obtenerFechasCSV(f1, f2);
@@ -1566,8 +1828,7 @@ void loop() {
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Monitor Ambiental ESP8266/DHT22</title>
 
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded" />
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script id="chartLibrary" async src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
     <style>
         *, *::before, *::after { box-sizing: border-box; }
@@ -1615,6 +1876,13 @@ void loop() {
             gap: 14px;
         }
 
+        /* LOCAL_ICONS_BEGIN */
+        .icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+        .local-icon { display: inline-flex; width: 1em; height: 1em; flex-shrink: 0;
+            font-size: 24px; line-height: 1; vertical-align: middle; }
+        .local-icon svg { width: 100%; height: 100%; fill: none; stroke: currentColor;
+            stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+        /* LOCAL_ICONS_END */
         .header-icon {
             font-size: 42px;
             color: #ff8b5d;
@@ -1644,7 +1912,7 @@ void loop() {
         /* HTTP_CLIENTS_BEGIN */
         .http-clients { display: flex; align-items: center; gap: 5px; margin-top: 5px;
             font-size: 11px; color: #AAA; }
-        .http-clients .material-symbols-rounded { font-size: 16px; }
+        .http-clients .local-icon { font-size: 16px; }
         /* HTTP_CLIENTS_END */
         .update-label {
             font-size: 9px;
@@ -1668,7 +1936,6 @@ void loop() {
         }
 
         .icon {
-            font-family: 'Material Symbols Rounded';
             font-size: 28px;
             vertical-align: middle;
         }
@@ -1736,6 +2003,11 @@ void loop() {
             min-width: 280px;
         }
 
+        /* CHART_AVAILABILITY_BEGIN */
+        .chart-message { position: absolute; inset: 0; display: grid; place-items: center;
+            margin: 0; padding: 12px; text-align: center; font-size: 12px; color: #aaa; }
+        .chart-message[hidden] { display: none; }
+        /* CHART_AVAILABILITY_END */
         .chart-canvas {
             position: relative;
             width: 100%;
@@ -1772,7 +2044,6 @@ void loop() {
         }
 
         .lunar-icon-title {
-            font-family: 'Material Symbols Rounded';
             font-size: 28px;
             color: #C8C9CC;
         }
@@ -1834,8 +2105,8 @@ void loop() {
             border-radius: 50%;
         }
 
-        #btnCSV span.material-symbols-rounded,
-        #btnClear span.material-symbols-rounded {
+        #btnCSV span.local-icon,
+        #btnClear span.local-icon {
             font-size: clamp(16px, 2.6vw, 24px);
         }
 
@@ -1888,6 +2159,8 @@ void loop() {
 
         /* LED_CONTROL_BEGIN */
         .card-heading.local-heading { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+        .local-heading .card-title-group { flex: 1; }
+        .local-heading .card-title-group > div { min-width: 0; }
         .environment-card[aria-labelledby="weatherTitle"] .card-heading { margin-bottom: 12px; }
         .led-context { min-width: 0; margin-bottom: 12px; font-size: 11px; line-height: 1.4; color: #AAA; }
         .led-context span { display: block; white-space: nowrap; }
@@ -1938,7 +2211,7 @@ void loop() {
         .weather-status[data-state="current"] { background: rgba(76,175,80,0.10); color: #98c69b; }
         .weather-status[data-state="stale"] { background: rgba(255,193,7,0.10); color: #d4b675; }
         .weather-location { display: flex; align-items: center; gap: 6px; color: #bdc2cc; font-size: 13px; }
-        .weather-location .material-symbols-rounded { font-size: 17px; color: #ff8b5d; }
+        .weather-location .local-icon { font-size: 17px; color: #ff8b5d; }
         /* WEATHER_OBSERVATION_BEGIN */
         .weather-location-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px; }
         .weather-observation { margin-left: auto; white-space: nowrap; font-size: clamp(9px, 2.8vw, 11px); color: #9096a4; }
@@ -2147,9 +2420,22 @@ void loop() {
     </style>
 </head>
 <body>
+    <!-- LOCAL_ICONS_BEGIN -->
+    <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+        <symbol id="icon-sensors" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8 7a7 7 0 0 0 0 10m8-10a7 7 0 0 1 0 10M4 3a12 12 0 0 0 0 18M20 3a12 12 0 0 1 0 18"/></symbol>
+        <symbol id="icon-devices" viewBox="0 0 24 24"><path d="M14 17H2V4h18v5M1 20h12"/><rect x="16" y="11" width="6" height="10" rx="1"/></symbol>
+        <symbol id="icon-wb_sunny" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+        <symbol id="icon-water_drop" viewBox="0 0 24 24"><path d="M12 2S5 10 5 15a7 7 0 0 0 14 0c0-5-7-13-7-13Z M8 15a4 4 0 0 0 4 4"/></symbol>
+        <symbol id="icon-partly_cloudy_day" viewBox="0 0 24 24"><path d="M4 14a5 5 0 1 1 9-4M7 2v1M1 8h1m1-5 1 1m8-1-1 1M3 13l1-1"/><path d="M9 21a4 4 0 1 1 1-8 5 5 0 0 1 9 1 3.5 3.5 0 0 1 0 7Z"/></symbol>
+        <symbol id="icon-location_on" viewBox="0 0 24 24"><path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 0 1 14 0Z"/><circle cx="12" cy="10" r="2"/></symbol>
+        <symbol id="icon-nightlight" viewBox="0 0 24 24"><path d="M20 15a9 9 0 0 1-11-12 9.5 9.5 0 1 0 11 12Z"/></symbol>
+        <symbol id="icon-delete" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+        <symbol id="icon-table" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></symbol>
+    </svg>
+    <!-- LOCAL_ICONS_END -->
     <div class="panel header-panel">
         <div class="header-info">
-            <span class="material-symbols-rounded header-icon">sensors</span>
+            <span class="local-icon header-icon" aria-hidden="true"><svg focusable="false"><use href="#icon-sensors"></use></svg></span>
             <div class="header-text">
                 <h1>Monitor Ambiental</h1>
                 <p class="header-subtitle">ESP8266 · DHT22</p>
@@ -2160,7 +2446,7 @@ void loop() {
             <span id="time" class="update-value">--/--/---- --:--:--</span>
             <!-- HTTP_CLIENTS_BEGIN -->
             <span class="http-clients" title="IPv4 distintas con GET /data en los últimos 30 s; + indica límite de registros">
-                <span class="material-symbols-rounded" aria-hidden="true">devices</span>
+                <span class="local-icon" aria-hidden="true"><svg focusable="false"><use href="#icon-devices"></use></svg></span>
                 <span id="httpClients" role="status" aria-live="polite">Clientes activos: --</span>
             </span>
             <!-- HTTP_CLIENTS_END -->
@@ -2172,10 +2458,10 @@ void loop() {
         <article class="panel environment-card" aria-labelledby="localTitle">
             <header class="card-heading local-heading">
                 <div class="card-title-group">
-                    <span class="material-symbols-rounded card-symbol" aria-hidden="true">sensors</span>
+                    <span class="local-icon card-symbol" aria-hidden="true"><svg focusable="false"><use href="#icon-sensors"></use></svg></span>
                     <div>
                         <h2 id="localTitle">Sensor local</h2>
-                        <p class="card-subtitle">Promedio 3 min</p>
+                        <p class="card-subtitle" id="sensorStatus" title="Promedio 3 min">Esperando primera lectura</p>
                     </div>
                 </div>
                 <!-- LED_CONTROL_BEGIN -->
@@ -2192,11 +2478,11 @@ void loop() {
             </header>
             <div class="metric-grid">
                 <div>
-                    <div class="section-title"><span class="icon icon-temp" aria-hidden="true">wb_sunny</span>Temperatura</div>
+                    <div class="section-title"><span class="local-icon icon icon-temp" aria-hidden="true"><svg focusable="false"><use href="#icon-wb_sunny"></use></svg></span>Temperatura</div>
                     <div class="reading"><span id="temp" class="value temp-reading">--.-</span><span class="reading-unit">°C</span></div>
                 </div>
                 <div>
-                    <div class="section-title"><span class="icon icon-hum" aria-hidden="true">water_drop</span>Humedad</div>
+                    <div class="section-title"><span class="local-icon icon icon-hum" aria-hidden="true"><svg focusable="false"><use href="#icon-water_drop"></use></svg></span>Humedad</div>
                     <div class="reading"><span id="hum" class="value hum-reading">--.-</span><span class="reading-unit">%</span></div>
                 </div>
             </div>
@@ -2209,10 +2495,10 @@ void loop() {
         <article class="panel environment-card" aria-labelledby="weatherTitle">
             <header class="card-heading">
                 <div class="card-title-group">
-                    <span class="material-symbols-rounded card-symbol" aria-hidden="true">partly_cloudy_day</span>
+                    <span class="local-icon card-symbol" aria-hidden="true"><svg focusable="false"><use href="#icon-partly_cloudy_day"></use></svg></span>
                     <div>
                         <h2 id="weatherTitle">Clima exterior</h2>
-                        <p class="card-subtitle">Corrientes · WeatherAPI</p>
+                        <p class="card-subtitle" id="weatherSource">Corrientes · WeatherAPI</p>
                     </div>
                 </div>
                 <span id="weatherStatus" class="weather-status" data-state="empty" role="status">Sin datos</span>
@@ -2225,18 +2511,18 @@ void loop() {
             <!-- LED_CONTROL_END -->
             <div class="metric-grid">
                 <div>
-                    <div class="section-title"><span class="icon icon-temp" aria-hidden="true">wb_sunny</span>Temperatura</div>
+                    <div class="section-title"><span class="local-icon icon icon-temp" aria-hidden="true"><svg focusable="false"><use href="#icon-wb_sunny"></use></svg></span>Temperatura</div>
                     <div class="reading"><span id="weatherTemp" class="value temp-reading">--</span><span class="reading-unit">°C</span></div>
                 </div>
                 <div>
-                    <div class="section-title"><span class="icon icon-hum" aria-hidden="true">water_drop</span>Humedad</div>
+                    <div class="section-title"><span class="local-icon icon icon-hum" aria-hidden="true"><svg focusable="false"><use href="#icon-water_drop"></use></svg></span>Humedad</div>
                     <div class="reading"><span id="weatherHum" class="value hum-reading">--</span><span class="reading-unit">%</span></div>
                 </div>
             </div>
             <div class="card-details">
                 <!-- WEATHER_OBSERVATION_BEGIN -->
                 <div class="weather-location-row">
-                    <div class="weather-location"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>Corrientes, Argentina</div>
+                    <div class="weather-location"><span class="local-icon" aria-hidden="true"><svg focusable="false"><use href="#icon-location_on"></use></svg></span>Corrientes, Argentina</div>
                     <span class="weather-observation">Observación <span id="weatherObserved">sin hora</span></span>
                 </div>
                 <!-- WEATHER_OBSERVATION_END -->
@@ -2249,7 +2535,7 @@ void loop() {
         <div class="lunar-overview">
             <span id="moonIcon" class="moon-emoji" aria-hidden="true">🌑</span>
             <div>
-                <div class="lunar-header"><span class="lunar-icon-title" aria-hidden="true">nightlight</span><span class="lunar-title">Fase Lunar</span></div>
+                <div class="lunar-header"><span class="local-icon lunar-icon-title" aria-hidden="true"><svg focusable="false"><use href="#icon-nightlight"></use></svg></span><span class="lunar-title">Fase Lunar</span></div>
                 <div class="lunar-phase-name"><span id="moonName">--</span></div>
             </div>
         </div>
@@ -2263,28 +2549,63 @@ void loop() {
     <div class="charts">
         <div class="chart-block">
             <h3>Temperatura (últimos segundos)</h3>
-            <div class="chart-canvas"><canvas id="tempChart"></canvas></div>
+            <div class="chart-canvas"><canvas id="tempChart"></canvas><p class="chart-message" role="status">Gráficas no disponibles sin Internet</p></div>
         </div>
         <div class="chart-block">
             <h3>Humedad (últimos segundos)</h3>
-            <div class="chart-canvas"><canvas id="humChart"></canvas></div>
+            <div class="chart-canvas"><canvas id="humChart"></canvas><p class="chart-message" role="status">Gráficas no disponibles sin Internet</p></div>
         </div>
     </div>
 
     <div class="charts">
         <div class="chart-block">
             <h3>Temperatura (última hora)</h3>
-            <div class="chart-canvas"><canvas id="tempHourChart"></canvas></div>
+            <div class="chart-canvas"><canvas id="tempHourChart"></canvas><p class="chart-message" role="status">Gráficas no disponibles sin Internet</p></div>
         </div>
         <div class="chart-block">
             <h3>Humedad (última hora)</h3>
-            <div class="chart-canvas"><canvas id="humHourChart"></canvas></div>
+            <div class="chart-canvas"><canvas id="humHourChart"></canvas><p class="chart-message" role="status">Gráficas no disponibles sin Internet</p></div>
         </div>
     </div>
 
     <script>
         let tempChart, humChart;
         let tempHourChart, humHourChart;
+        // CHART_AVAILABILITY_BEGIN
+        let graficosDisponibles = false;
+        function protegerGraficos(operacion, grafico = null) {
+            const mensajes = grafico ?
+                [grafico.canvas.parentElement.querySelector('.chart-message')] :
+                document.querySelectorAll('.chart-message');
+            try {
+                operacion();
+                if (grafico) mensajes.forEach(mensaje => { mensaje.hidden = true; });
+            } catch (error) {
+                console.error('Error de gráfica', grafico ? grafico.canvas.id : 'inicialización o datos', error);
+                mensajes.forEach(mensaje => {
+                    mensaje.textContent = 'Gráfica no disponible temporalmente';
+                    mensaje.hidden = false;
+                });
+            }
+        }
+        function inicializarGraficos() {
+            if (graficosDisponibles || typeof Chart !== 'function') return;
+            protegerGraficos(() => {
+                try {
+                    crearGraficos();
+                } catch (error) {
+                    for (const id of ['tempChart', 'humChart', 'tempHourChart', 'humHourChart']) {
+                        try { Chart.getChart(id)?.destroy(); }
+                        catch (cleanupError) { console.error('Error al liberar gráfica', id, cleanupError); }
+                    }
+                    throw error;
+                }
+                graficosDisponibles = true;
+                document.querySelectorAll('.chart-message').forEach(message => { message.hidden = true; });
+            });
+        }
+        document.getElementById('chartLibrary').addEventListener('load', inicializarGraficos);
+        // CHART_AVAILABILITY_END
 
         const HOUR_POINTS = 60;
         function crearGraficos() {
@@ -2466,11 +2787,11 @@ void loop() {
                 chart.data.datasets[0].data.shift();
             }
 
-            chart.update();
+            protegerGraficos(() => chart.update(), chart);
         }
 
         function actualizarEscalaTemperatura() {
-            const valores = tempChart.data.datasets[0].data;
+            const valores = tempChart.data.datasets[0].data.filter(Number.isFinite);
             if (!valores.length) return;
 
             const minimo = Math.min(...valores);
@@ -2524,7 +2845,7 @@ void loop() {
         }
 
         function actualizarEscalaHumedad() {
-            const valores = humChart.data.datasets[0].data;
+            const valores = humChart.data.datasets[0].data.filter(Number.isFinite);
             if (!valores.length) return;
 
             const minimo = Math.max(0, Math.min(...valores));
@@ -2564,8 +2885,11 @@ void loop() {
             // WEATHER_OBSERVATION_BEGIN
             document.getElementById('weatherObserved').textContent = valid && weather.observed ? weather.observed : 'sin hora';
             // WEATHER_OBSERVATION_END
-            status.textContent = !valid ? 'Sin datos' : (weather.stale ? 'Datos anteriores' : 'Datos disponibles');
-            status.dataset.state = !valid ? 'empty' : (weather.stale ? 'stale' : 'current');
+            document.getElementById('weatherSource').textContent = weather && weather.queryError ?
+                'Error de consulta WeatherAPI' : 'Corrientes · WeatherAPI';
+            status.textContent = !valid ? 'Sin datos' : weather.observationStatus === 'current' ?
+                'Observación vigente' : weather.observationStatus === 'old' ? 'Observación antigua' : 'Hora sin verificar';
+            status.dataset.state = !valid ? 'empty' : weather.observationStatus === 'current' ? 'current' : 'stale';
         }
 
         // LED_CONTROL_BEGIN
@@ -2593,33 +2917,39 @@ void loop() {
 
         function mostrarContextoLed(state, context = null, weather = null) {
             const manual = state.mode === 'manual';
+            const connectionAlert = !manual && context && context.d6 === 'connection_alert' && context.d7 === 'connection_alert';
             let d6 = 'Confirmando motivo';
             let d7 = 'Confirmando motivo';
+            let d6State = state.d6 ? 'Encendido' : 'Apagado';
+            let d7State = state.d7 ? 'Encendido' : 'Apagado';
             const forecast = !manual && context && context.d7 === 'forecast';
+            if (forecast) d7State = context.window ? 'Parpadeando' : 'Apagado';
             if (manual) {
                 d6 = d7 = 'Control manual';
+            } else if (connectionAlert) {
+                d6State = d7State = 'Parpadeando';
+                d6 = d7 = 'Sin conexión';
             } else if (context && weather) {
                 if (!weather.valid) d6 = d7 = 'Sin datos meteorológicos';
-                else if (weather.stale) {
-                    d6 = 'Datos meteorológicos antiguos';
-                    d7 = forecast ? `Pronóstico antiguo${context.window ? '' : ' (pausa)'}` : 'Datos meteorológicos antiguos';
+                else if (weather.observationStatus !== 'current') {
+                    d6 = weather.observationStatus === 'old' ? 'Observación antigua' : 'Hora sin verificar';
+                    d7 = forecast ? 'Lluvia prevista en 3 h' : d6;
                 } else {
                     if (['hot', 'normal'].includes(context.d6) && Number.isFinite(context.threshold))
                         d6 = `Temperatura ${context.d6 === 'hot' ? '≥' : 'menor a'} ${context.threshold.toLocaleString('es-AR')} °C`;
                     if (context.d7 === 'rain') d7 = 'Lluvia reportada' + (Number.isFinite(context.precip) ? ` (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)` : '');
-                    else if (forecast) d7 = context.window ? 'Pronóstico de lluvia próximas 3 h' : 'Pronóstico 3 h (pausa)';
+                    else if (forecast) d7 = 'Lluvia prevista en 3 h';
                     else if (context.d7 === 'forecast_unavailable') d7 = 'Pronóstico 3 h no disponible';
                     else if (context.d7 === 'rain_unconfirmed') d7 = 'Lluvia sin confirmar';
                     else if (context.d7 === 'below_threshold') d7 = context.criterion === 'condition' ?
                         'Condición de lluvia bajo umbral' :
                         `Precipitación bajo umbral (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)`;
-                    else if (context.d7 === 'dry') d7 = 'Sin lluvia detectada';
+                    else if (context.d7 === 'dry') d7 = 'Sin lluvia reportada';
                     else if (context.d7 === 'test') d7 = 'Prueba de lluvia';
                 }
             }
-            document.getElementById('ledD6Info').textContent = `Rojo · ${state.d6 ? 'Encendido' : 'Apagado'} — ${d6}`;
-            document.getElementById('ledD7Info').textContent = forecast && context.window && weather && weather.valid && !weather.stale ?
-                `Amarillo · ${d7}` : `Amarillo · ${forecast ? 'Intermitente' : state.d7 ? 'Encendido' : 'Apagado'} — ${d7}`;
+            document.getElementById('ledD6Info').textContent = `Rojo · ${d6State} — ${d6}`;
+            document.getElementById('ledD7Info').textContent = `Amarillo · ${d7State} — ${d7}`;
         }
 
         function errorLed() {
@@ -2670,22 +3000,116 @@ void loop() {
                 'Clientes activos: sin conexión';
         }
         // HTTP_CLIENTS_END
+        const HTTP_POLL_TIMEOUT_MS = 15000;
+        let datosPendientes = false;
+        let csvInfoPendiente = false;
+        let ultimaMuestraLocal = null;
+        let huecoLocal = false;
+        const LOCAL_COMM_GRACE_MS = 20000;
+        let ultimaRespuestaLocal = null;
+        let muestraLocalHasta = null;
+        let muestraRecibida = null;
+        let hayValoresLocales = false;
+        let ultimoUptimeLocal = null;
+
+        function estadoSensorLocal(mensaje, esperando = false) {
+            document.getElementById('sensorStatus').textContent = mensaje;
+            for (const id of ['temp', 'hum']) {
+                document.getElementById(id).style.opacity = esperando ? '0.65' : '';
+            }
+        }
+
+        function esperarDatosLocales(error = false) {
+            const ahora = performance.now();
+            if (ultimaRespuestaLocal === null) {
+                if (error) invalidarDatosLocales('Error de comunicación /data');
+                return;
+            }
+            if (ahora - ultimaRespuestaLocal > LOCAL_COMM_GRACE_MS) {
+                invalidarDatosLocales('Sin respuesta reciente de /data');
+            } else if (hayValoresLocales && (error || ahora > muestraLocalHasta)) {
+                estadoSensorLocal(error ? 'Último dato recibido · error de /data' :
+                    'Último dato recibido · esperando /data', true);
+                marcarHuecoLocal();
+            }
+        }
+
+        function recibirMuestraLocal(d) {
+            const ahora = performance.now();
+            const uint32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+            if (!d || ![d.temp, d.hum, d.tempAvg, d.humAvg].every(n => n === null || Number.isFinite(n)) ||
+                !(d.sampleId === null || uint32(d.sampleId)) ||
+                !(d.sampleAge === null || uint32(d.sampleAge))) {
+                throw new Error('Medición local inválida');
+            }
+            const uptime = d.diagnostics && d.diagnostics.uptimeMs;
+            const retroceso = (actual, previo) => previo !== null && ((actual - previo) >>> 0) > 0x7fffffff;
+            const reinicio = uint32(uptime) ? retroceso(uptime, ultimoUptimeLocal) :
+                d.sampleId !== null && retroceso(d.sampleId, muestraRecibida);
+            if (reinicio) {
+                marcarHuecoLocal();
+                ultimaMuestraLocal = muestraRecibida = muestraLocalHasta = null;
+            }
+            if (uint32(uptime)) ultimoUptimeLocal = uptime;
+            const repetida = d.sampleId !== null && d.sampleId === muestraRecibida;
+            const limite = uint32(d.sampleAge) ? ahora + 10000 - d.sampleAge : null;
+            muestraLocalHasta = repetida && muestraLocalHasta !== null && limite !== null ?
+                Math.min(muestraLocalHasta, limite) : limite;
+            muestraRecibida = d.sampleId;
+            ultimaRespuestaLocal = ahora;
+            const disponible = uint32(d.sampleId) && uint32(d.sampleAge) &&
+                Number.isFinite(d.temp) && Number.isFinite(d.hum) && ahora <= muestraLocalHasta;
+            document.getElementById('temp').textContent = disponible && Number.isFinite(d.tempAvg) ? d.tempAvg.toFixed(1) : '--.-';
+            document.getElementById('hum').textContent = disponible && Number.isFinite(d.humAvg) ? d.humAvg.toFixed(0) : '--.-';
+            hayValoresLocales = disponible && (Number.isFinite(d.tempAvg) || Number.isFinite(d.humAvg));
+            if (disponible) {
+                estadoSensorLocal(Number.isFinite(d.tempAvg) && Number.isFinite(d.humAvg) ?
+                    'Mediciones disponibles' : 'Datos desactualizados');
+            } else {
+                invalidarDatosLocales(d.sampleId === null ? 'Esperando primera lectura' : 'Datos desactualizados');
+            }
+            return disponible;
+        }
+
+        function invalidarDatosLocales(mensaje) {
+            hayValoresLocales = false;
+            document.getElementById('temp').textContent = '--.-';
+            document.getElementById('hum').textContent = '--.-';
+            estadoSensorLocal(mensaje);
+            marcarHuecoLocal();
+        }
+
+        function marcarHuecoLocal() {
+            if (graficosDisponibles && ultimaMuestraLocal !== null && !huecoLocal) {
+                protegerGraficos(() => {
+                    agregarPunto(tempChart, '', null, 40);
+                    agregarPunto(humChart, '', null, 40);
+                });
+                huecoLocal = true;
+            }
+        }
+
         function actualizarDatos() {
+            esperarDatosLocales();
+            if (datosPendientes) return;
+            datosPendientes = true;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), HTTP_POLL_TIMEOUT_MS);
             // LED_CONTROL_BEGIN
             const ledVersion = ledGeneration;
             // LED_CONTROL_END
-            fetch('/data')
+            fetch('/data', { signal: controller.signal })
                 .then(r => {
                     if (!r.ok) throw new Error('Error HTTP /data');
                     return r.json();
                 })
                 .then(d => {
-                    document.getElementById('temp').textContent = Number.isFinite(d.tempAvg) ? d.tempAvg.toFixed(1) : '--.-';
-                    document.getElementById('hum').textContent = Number.isFinite(d.humAvg) ? d.humAvg.toFixed(0) : '--.-';
-                    document.getElementById('tmin').textContent = d.tmin.toFixed(1);
-                    document.getElementById('tmax').textContent = d.tmax.toFixed(1);
-                    document.getElementById('hmin').textContent = d.hmin.toFixed(0);
-                    document.getElementById('hmax').textContent = d.hmax.toFixed(0);
+                    if (controller.signal.aborted) return;
+                    const disponible = recibirMuestraLocal(d);
+                    document.getElementById('tmin').textContent = Number.isFinite(d.tmin) ? d.tmin.toFixed(1) : '--.-';
+                    document.getElementById('tmax').textContent = Number.isFinite(d.tmax) ? d.tmax.toFixed(1) : '--.-';
+                    document.getElementById('hmin').textContent = Number.isFinite(d.hmin) ? d.hmin.toFixed(0) : '--.-';
+                    document.getElementById('hmax').textContent = Number.isFinite(d.hmax) ? d.hmax.toFixed(0) : '--.-';
                     document.getElementById('time').textContent = d.time;
                     actualizarClimaExterior(d.weather);
                     // HTTP_CLIENTS_BEGIN
@@ -2706,42 +3130,54 @@ void loop() {
                     document.getElementById('nextNewMoon').textContent = d.nextNewMoon;
                     document.getElementById('nextFullMoon').textContent = d.nextFullMoon;
 
-                    agregarPunto(tempChart, d.time, d.temp, 40);
-                    agregarPunto(humChart, d.time, d.hum, 40);
+                    if (!graficosDisponibles) return; // CHART_AVAILABILITY_GUARD
+                    protegerGraficos(() => {
+                        if (disponible && d.sampleId !== ultimaMuestraLocal) {
+                            if (ultimaMuestraLocal !== null && !huecoLocal &&
+                                ((d.sampleId - ultimaMuestraLocal) >>> 0) > 10000) {
+                                marcarHuecoLocal();
+                            }
+                            agregarPunto(tempChart, d.time, d.temp, 40);
+                            agregarPunto(humChart, d.time, d.hum, 40);
+                            ultimaMuestraLocal = d.sampleId;
+                            huecoLocal = false;
+                        }
 
-                    actualizarEscalaTemperatura();
-                    actualizarEscalaHumedad();
+                        actualizarEscalaTemperatura();
+                        actualizarEscalaHumedad();
 
-                    tempChart.update();
-                    humChart.update();
+                        protegerGraficos(() => tempChart.update(), tempChart);
+                        protegerGraficos(() => humChart.update(), humChart);
 
-                    const hc = d.hcount;
+                        const hc = d.hcount;
 
-                    tempHourChart.data.datasets[0].data = [];
-                    humHourChart.data.datasets[0].data = [];
+                        tempHourChart.data.datasets[0].data = [];
+                        humHourChart.data.datasets[0].data = [];
 
-                    for (let i = 0; i < hc; i++) {
-                        tempHourChart.data.datasets[0].data.push({ x: i, y: d.histT[i] });
-                        humHourChart.data.datasets[0].data.push({ x: i, y: d.histH[i] });
-                    }
+                        for (let i = 0; i < hc; i++) {
+                            tempHourChart.data.datasets[0].data.push({ x: i, y: d.histT[i] });
+                            humHourChart.data.datasets[0].data.push({ x: i, y: d.histH[i] });
+                        }
 
-                    if (hc > 2) {
-                        const minT = Math.min(...d.histT);
-                        const maxT = Math.max(...d.histT);
-                        tempHourChart.options.scales.y.min = minT - 4;
-                        tempHourChart.options.scales.y.max = maxT + 4;
+                        if (hc > 2) {
+                            const minT = Math.min(...d.histT);
+                            const maxT = Math.max(...d.histT);
+                            tempHourChart.options.scales.y.min = minT - 4;
+                            tempHourChart.options.scales.y.max = maxT + 4;
 
-                        const minH = Math.min(...d.histH);
-                        const maxH = Math.max(...d.histH);
-                        humHourChart.options.scales.y.min = minH - 20;
-                        humHourChart.options.scales.y.max = maxH + 20;
-                    }
+                            const minH = Math.min(...d.histH);
+                            const maxH = Math.max(...d.histH);
+                            humHourChart.options.scales.y.min = minH - 20;
+                            humHourChart.options.scales.y.max = maxH + 20;
+                        }
 
-                    tempHourChart.update();
-                    humHourChart.update();
+                        protegerGraficos(() => tempHourChart.update(), tempHourChart);
+                        protegerGraficos(() => humHourChart.update(), humHourChart);
+                    });
                 })
                 .catch(err => {
                     console.error('Error al obtener /data', err);
+                    esperarDatosLocales(true);
                     // HTTP_CLIENTS_BEGIN
                     mostrarClientes(null);
                     // HTTP_CLIENTS_END
@@ -2749,15 +3185,19 @@ void loop() {
                     // LED_CONTROL_BEGIN
                     if (!ledPending && ledVersion === ledGeneration) errorLed();
                     // LED_CONTROL_END
+                })
+                .finally(() => {
+                    clearTimeout(timeout);
+                    datosPendientes = false;
                 });
         }
 
-        window.addEventListener('load', () => {
+        document.addEventListener('DOMContentLoaded', () => {
             // LED_CONTROL_BEGIN
             document.getElementById('ledSwitch').addEventListener('click', () => cambiarLed());
             document.getElementById('ledAuto').addEventListener('click', () => cambiarLed(true));
             // LED_CONTROL_END
-            crearGraficos();
+            inicializarGraficos();
             actualizarDatos();
             setInterval(actualizarDatos, 2000);
             cargarInfoCSV();
@@ -2765,13 +3205,25 @@ void loop() {
         });
 
         function cargarInfoCSV() {
-            fetch('/csvinfo')
-                .then(r => r.json())
+            if (csvInfoPendiente) return;
+            csvInfoPendiente = true;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), HTTP_POLL_TIMEOUT_MS);
+            fetch('/csvinfo', { signal: controller.signal })
+                .then(r => {
+                    if (!r.ok) throw new Error('Error HTTP /csvinfo');
+                    return r.json();
+                })
                 .then(d => {
+                    if (controller.signal.aborted) return;
                     document.getElementById('csvFirst').textContent = d.first || '--/--/----';
                     document.getElementById('csvLast').textContent = d.last || '--/--/----';
                 })
-                .catch(err => console.error('Error al obtener /csvinfo', err));
+                .catch(err => console.error('Error al obtener /csvinfo', err))
+                .finally(() => {
+                    clearTimeout(timeout);
+                    csvInfoPendiente = false;
+                });
         }
     </script>
 
@@ -2792,13 +3244,13 @@ void loop() {
         <div class="csv-actions">
             <!-- ========== BOTÓN CLEAR (ROJO) ========== -->
             <button id="btnClear" class="circular-btn btn-clear">
-                <span class="material-symbols-rounded btn-icon">delete</span>
+                <span class="local-icon btn-icon" aria-hidden="true"><svg focusable="false"><use href="#icon-delete"></use></svg></span>
                 <span class="btn-label">Clear</span>
             </button>
 
             <!-- ========== BOTÓN CSV (VERDE) ========== -->
             <button id="btnCSV" class="circular-btn btn-csv">
-                <span class="material-symbols-rounded btn-icon">table</span>
+                <span class="local-icon btn-icon" aria-hidden="true"><svg focusable="false"><use href="#icon-table"></use></svg></span>
                 <span class="btn-label">.CSV</span>
             </button>
         </div>
@@ -2815,7 +3267,17 @@ void loop() {
 
         document.getElementById('btnClear').addEventListener('click', function () {
             if (confirm('¿Seguro que deseas borrar TODO el historial del CSV?')) {
-                fetch('/clearcsv')
+                let key = prompt('Clave de borrado del historial:');
+                if (key === null) return;
+                if (!/^[\x21-\x7E]{1,64}$/.test(key)) {
+                    alert('Ingresá una clave de 1 a 64 caracteres ASCII sin espacios.');
+                    return;
+                }
+                const operation = fetch('/clearcsv', {
+                    method: 'POST', headers: {Authorization: `Bearer ${key}`}, cache: 'no-store'
+                });
+                key = '';
+                operation
                     .then(r => {
                         if (!r.ok) throw new Error('Error al borrar CSV');
                         alert('Historial CSV borrado correctamente.');

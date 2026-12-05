@@ -5,6 +5,10 @@
 // 19 cubetas de 10 s: ventana aproximada de 180 s, ponderada por muestra.
 class LocalAverage {
  public:
+  bool hasSample() const { return valid_; }
+  uint32_t sampleId() const { return lastValid_; }
+  uint32_t sampleAge(uint32_t now) const { return uint32_t(now - lastValid_); }
+  bool fresh(uint32_t now) const { return valid_ && sampleAge(now) <= 10000U; }
   void add(uint32_t now, float temperature, float humidity) {
     if (!isfinite(temperature) || !isfinite(humidity)) return;
     advance(now);
@@ -19,7 +23,7 @@ class LocalAverage {
   bool get(uint32_t now, float &temperature, float &humidity) {
     advance(now);
     // Dos lecturas perdidas consecutivas como margen para bloqueos puntuales.
-    if (!valid_ || uint32_t(now - lastValid_) > 10000U) return false;
+    if (!fresh(now)) return false;
     float t = 0, h = 0;
     uint32_t count = 0;
     for (const Bucket &bucket : buckets_) {

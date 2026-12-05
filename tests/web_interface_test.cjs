@@ -9,17 +9,18 @@ const path = require('node:path');
 (async () => {
     const source = fs.readFileSync(path.join(__dirname, '../ESP8266_DHT22/ESP8266_DHT22.ino'), 'utf8');
     const html = source.match(/R"rawliteral\(([\s\S]*?)\)rawliteral"/)[1];
+    assert.doesNotMatch(html, /fonts\.googleapis|fonts\.gstatic|Material Symbols|material-symbols-rounded/);
     const output = process.env.WEB_TEST_OUTPUT || path.join(require('node:os').tmpdir(), 'redes-web-test');
     fs.mkdirSync(output, { recursive: true });
     const ledState = (mode, d6, d7 = d6) => ({ mode, on: d6 && d7, d6, d7 });
     const state = {
-        weather: { valid: false, temp: null, hum: null, updated: null, stale: false },
+        weather: { valid: false, temp: null, hum: null, updated: null, observationStatus: 'unverified', queryError: false },
         temp: 26.8, hum: 52, offline: false, clears: 0, csvRequests: 0, clearFailure: false,
         led: ledState('auto', false), ledFailure: false, clients: { active: 1, limited: false }
     };
     const stamp = '18/10/2026 05:10:00';
     const payload = () => ({
-        temp: state.temp, hum: state.hum, tempAvg: state.tempAvg === undefined ? state.temp : state.tempAvg, humAvg: state.humAvg === undefined ? state.hum : state.humAvg, tmin: 24.1, tmax: 28.4, hmin: 48, hmax: 60,
+        sampleId: Date.now() >>> 0, sampleAge: 0, temp: state.temp, hum: state.hum, tempAvg: state.tempAvg === undefined ? state.temp : state.tempAvg, humAvg: state.humAvg === undefined ? state.hum : state.humAvg, tmin: 24.1, tmax: 28.4, hmin: 48, hmax: 60,
         time: '18/10/2026 05:12:00', hcount: 3, histT: [26.2, 26.6, 26.8], histH: [51, 52, 52],
         moonIcon: '🌓', moonName: 'Cuarto creciente', nextNewMoon: '09/11/2026', nextFullMoon: '26/10/2026',
         weather: state.weather, led: state.led, clients: state.clients,
@@ -32,7 +33,7 @@ const path = require('node:path');
             if (state.ledFailure) { res.writeHead(503); return res.end('unavailable'); }
             const query = new URL(req.url, 'http://localhost').searchParams;
             state.led = query.get('mode') === 'auto' ?
-                ledState('auto', state.weather.valid && state.weather.temp >= 35, false) :
+                ledState('auto', state.weather.valid && state.weather.observationStatus === 'current' && state.weather.temp >= 35, false) :
                 ledState('manual', query.get('on') === '1');
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify(state.led));
@@ -47,7 +48,15 @@ const path = require('node:path');
             res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename="historial_prueba.csv"' });
             return res.end('FechaHora,TemperaturaLocal_C,HumedadLocal_pct,TemperaturaExterior_C,HumedadExterior_pct,FechaHoraWeatherAPI\r\n18/10/2026 05:10:00,26.8,52,,,\r\n01/11/2026 12:00:00,27.1,54,32.4,64,01/11/2026 11:55:00\r\n');
         }
-        if (req.url === '/clearcsv') { state.clears++; res.writeHead(state.clearFailure ? 500 : 200); return res.end(state.clearFailure ? 'Error CSV' : 'CSV borrado correctamente'); }
+        if (req.url === '/clearcsv') {
+            assert.equal(req.method, 'POST');
+            if (req.headers.authorization !== 'Bearer fixture-clear-password') {
+                res.writeHead(403); return res.end('Solicitud de borrado rechazada.');
+            }
+            if (!state.clearFailure) state.clears++;
+            res.writeHead(state.clearFailure ? 500 : 200);
+            return res.end(state.clearFailure ? 'Error CSV' : 'CSV borrado correctamente');
+        }
         res.writeHead(404); res.end();
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -61,10 +70,33 @@ const path = require('node:path');
         page.on('pageerror', error => errors.push(error.message));
         page.on('request', req => requests.push(req.url()));
         const dialogs = [];
-        page.on('dialog', dialog => { dialogs.push(dialog.message()); dialog.accept(); });
+        let clearPrompt = 'fixture-clear-password';
+        let cancelClear = false;
+        let cancelClearPrompt = false;
+        page.on('dialog', dialog => {
+            dialogs.push(dialog.message());
+            if ((dialog.type() === 'confirm' && cancelClear) ||
+                (dialog.type() === 'prompt' && cancelClearPrompt)) dialog.dismiss();
+            else dialog.accept(dialog.type() === 'prompt' ? clearPrompt : undefined);
+        });
+        const chartDownload = page.waitForResponse(response => response.url().includes('cdn.jsdelivr.net/npm/chart.js'));
         await page.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: 'load' });
+        const chartFixture = await (await chartDownload).body();
         await page.waitForFunction(() => typeof Chart !== 'undefined' && document.getElementById('temp').textContent === '26.8');
         await page.evaluate(() => document.fonts.ready);
+        await page.evaluate(() => {
+            window.originalTempUpdate = tempChart.update;
+            tempChart.update = () => { throw new Error('simulated Chart.js rendering error'); };
+            actualizarDatos();
+        });
+        await page.waitForFunction(() => !document.querySelector('#tempChart').parentElement.querySelector('.chart-message').hidden);
+        assert.equal(await page.locator('#temp').textContent(), '26.8');
+        assert.equal(await page.locator('#sensorStatus').textContent(), 'Mediciones disponibles');
+        assert.equal(await page.locator('#httpClients').textContent(), 'Clientes activos: 1');
+        await page.evaluate(() => { tempChart.update = window.originalTempUpdate; actualizarDatos(); });
+        await page.waitForFunction(() => document.querySelector('#tempChart').parentElement.querySelector('.chart-message').hidden);
+        assert.equal(await page.locator('.local-icon').count(), 12);
+        assert.equal(await page.locator('.icon-sprite symbol').count(), 9);
         assert.equal(await page.locator('#weatherTemp').textContent(), '--');
         assert.equal(await page.locator('#weatherUpdated').textContent(), 'Sin datos');
         assert.equal(await page.locator('#weatherObserved').textContent(), 'sin hora');
@@ -177,7 +209,11 @@ const path = require('node:path');
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => !document.getElementById('ledSwitch').disabled);
 
-        state.weather = { valid: true, temp: 32.4, hum: 0, updated: stamp, observed: '05:00', stale: false };
+        state.weather.queryError = true;
+        await page.evaluate(() => actualizarDatos());
+        await page.waitForFunction(() => document.getElementById('weatherSource').textContent === 'Error de consulta WeatherAPI');
+        assert.equal(await page.locator('#weatherStatus').textContent(), 'Sin datos');
+        state.weather = { valid: true, temp: 32.4, hum: 0, updated: stamp, observed: '05:00', observationStatus: 'current', queryError: false };
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => document.getElementById('weatherTemp').textContent === '32.4');
         assert.equal(await page.locator('#weatherHum').textContent(), '0');
@@ -189,13 +225,16 @@ const path = require('node:path');
         await page.waitForFunction(() => document.getElementById('weatherObserved').textContent === '17/10 23:58');
         assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
         state.weather.observed = null;
+        state.weather.observationStatus = 'unverified';
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => document.getElementById('weatherObserved').textContent === 'sin hora');
         assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
+        assert.equal(await page.locator('#weatherStatus').textContent(), 'Hora sin verificar');
         state.weather.hum = 64;
-        state.weather.stale = true;
+        state.weather.observed = '17/10 23:58';
+        state.weather.observationStatus = 'old';
         await page.evaluate(() => actualizarDatos());
-        await page.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Datos anteriores');
+        await page.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Observación antigua');
         assert.equal(await page.locator('#weatherTemp').textContent(), '32.4');
         assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
 
@@ -204,9 +243,13 @@ const path = require('node:path');
         await page.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Sin conexión local');
         assert.equal(await page.locator('#weatherUpdated').textContent(), stamp);
         state.offline = false;
-        state.weather.stale = false;
+        state.weather.observationStatus = 'current';
+        state.weather.queryError = true;
         await page.evaluate(() => actualizarDatos());
-        await page.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Datos disponibles');
+        await page.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Observación vigente');
+        assert.equal(await page.locator('#weatherSource').textContent(), 'Error de consulta WeatherAPI');
+        assert.equal(await page.locator('#weatherTemp').textContent(), '32.4');
+        state.weather.queryError = false;
 
         assert.equal(await page.locator('#moonName').textContent(), 'Cuarto creciente');
         assert.equal(await page.locator('#nextNewMoon').textContent(), '09/11/2026');
@@ -319,7 +362,7 @@ const path = require('node:path');
         await page.evaluate(() => actualizarDatos());
         await page.waitForFunction(() => tempChart.data.datasets[0].data.at(-1) === 30.8);
         assert.ok(await page.evaluate(() => {
-            const values = tempChart.data.datasets[0].data;
+            const values = tempChart.data.datasets[0].data.filter(Number.isFinite);
             const y = tempChart.options.scales.y;
             return y.max - y.min >= 3 && Math.min(...values) > y.min &&
                 Math.max(...values) < y.max && values.at(-1) === 30.8;
@@ -360,20 +403,21 @@ const path = require('node:path');
         delete state.tempAvg; delete state.humAvg;
 
         // Explicaciones suministradas por el firmware: no inferir lluvia en el navegador.
-        const contextCheck = async (led, context, weather = {valid:true,temp:35,hum:64,updated:stamp,stale:false}) => {
+        const contextCheck = async (led, context, weather = {valid:true,temp:35,hum:64,updated:stamp,observationStatus:'current'}) => {
             state.led = led; state.ledContext = context; state.weather = weather;
             await page.evaluate(() => actualizarDatos());
             await page.waitForFunction(expected => document.getElementById('ledD7Info').textContent === expected,
                 led.mode === 'manual' ? `Amarillo · ${led.d7 ? 'Encendido' : 'Apagado'} — Control manual` :
+                context.d7 === 'connection_alert' ? 'Amarillo · Parpadeando — Sin conexión' :
                 !weather.valid ? 'Amarillo · Apagado — Sin datos meteorológicos' :
-                weather.stale ? 'Amarillo · Apagado — Datos meteorológicos antiguos' :
+                context.d7 === 'forecast' ? `Amarillo · ${context.window ? 'Parpadeando' : 'Apagado'} — Lluvia prevista en 3 h` :
+                weather.observationStatus === 'old' ? 'Amarillo · Apagado — Observación antigua' :
+                weather.observationStatus !== 'current' ? 'Amarillo · Apagado — Hora sin verificar' :
                 context.d7 === 'rain' ? 'Amarillo · Encendido — Lluvia reportada (0,2 mm)' :
-                context.d7 === 'forecast' ? (context.window ? 'Amarillo · Pronóstico de lluvia próximas 3 h' :
-                    'Amarillo · Intermitente — Pronóstico 3 h (pausa)') :
                 context.d7 === 'forecast_unavailable' ? 'Amarillo · Apagado — Pronóstico 3 h no disponible' :
                 context.d7 === 'rain_unconfirmed' ? 'Amarillo · Apagado — Lluvia sin confirmar' :
                 context.d7 === 'below_threshold' ? `Amarillo · Apagado — ${context.criterion === 'condition' ? 'Condición de lluvia bajo umbral' : `Precipitación bajo umbral (${context.precip.toLocaleString('es-AR', {maximumFractionDigits: 2})} mm)`}` :
-                'Amarillo · Apagado — Sin lluvia detectada');
+                'Amarillo · Apagado — Sin lluvia reportada');
         };
         const rainContext = {d6:'hot',d7:'rain',criterion:'precip',window:false,precip:0.2,code:1183,threshold:35};
         await contextCheck(ledState('auto', true, true), rainContext);
@@ -391,12 +435,12 @@ const path = require('node:path');
         }
         assert.equal(await localCard.locator('#ledSwitch').count(), 1);
         assert.equal(await localCard.locator('#ledAuto').count(), 1);
-        assert.equal(await localCard.locator('.card-subtitle').textContent(), 'Promedio 3 min');
+        assert.equal(await localCard.locator('.card-subtitle').textContent(), 'Mediciones disponibles');
         assert.equal(await page.locator('.led-context p, .led-context small, .led-context br').count(), 0);
         assert.doesNotMatch(await page.locator('.led-context').textContent(), /Código|Umbral|Última consulta|1153/);
-        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'below_threshold',precip:0.02}, {...state.weather,stale:false});
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'below_threshold',precip:0.02}, state.weather);
         assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Precipitación bajo umbral (0,02 mm)');
-        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'condition',precip:0,code:1153}, {...state.weather,stale:false});
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'below_threshold',criterion:'condition',precip:0,code:1153}, state.weather);
         assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Condición de lluvia bajo umbral');
         for (const code of [1087, 1000]) {
             await contextCheck(ledState('auto', false, false),
@@ -405,22 +449,44 @@ const path = require('node:path');
         }
         await contextCheck(ledState('auto', false, false),
             {...rainContext,d6:'normal',d7:'forecast',criterion:'unconfirmed',precip:0.15,code:1087,window:true});
-        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Pronóstico de lluvia próximas 3 h');
-        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:true});
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Parpadeando — Lluvia prevista en 3 h');
+        for (const on of [true, false]) {
+            await contextCheck(ledState('auto', false, on), {...rainContext,d6:'normal',d7:'forecast',window:true});
+            assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Parpadeando — Lluvia prevista en 3 h');
+        }
         assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Apagado — Temperatura menor a 35 °C');
-        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Pronóstico de lluvia próximas 3 h');
         await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast',window:false});
-        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Intermitente — Pronóstico 3 h (pausa)');
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Lluvia prevista en 3 h');
         await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'forecast_unavailable'});
+        const alertContext = {...rainContext,d6:'connection_alert',d7:'connection_alert'};
+        for (const on of [true, false]) for (const weather of [
+            {valid:true,temp:35,hum:64,updated:stamp,observationStatus:'current'},
+            {valid:true,temp:35,hum:64,updated:stamp,observationStatus:'old'},
+            {valid:false,temp:null,hum:null,updated:null,observationStatus:'unverified'}
+        ]) {
+            await contextCheck(ledState('auto', on), alertContext, weather);
+            assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Parpadeando — Sin conexión');
+        }
+        for (const on of [true, false]) {
+            await contextCheck(ledState('manual', on), alertContext);
+            assert.equal(await page.locator('#ledD6Info').textContent(), `Rojo · ${on ? 'Encendido' : 'Apagado'} — Control manual`);
+        }
+        // Recuperacion: el siguiente /data restituye el motivo automatico confirmado.
+        await contextCheck(ledState('auto', true, true), rainContext);
+        assert.equal(await page.locator('#ledD6Info').textContent(), 'Rojo · Encendido — Temperatura ≥ 35 °C');
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'dry'});
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Apagado — Sin lluvia reportada');
         for (const threshold of [30, 35.5]) for (const hot of [false, true]) {
             await contextCheck(ledState('auto', hot, false),
                 {...rainContext, d6:hot ? 'hot' : 'normal', d7:'dry', threshold},
-                {valid:true,temp:hot ? 40 : 23,hum:64,updated:stamp,stale:false});
+                {valid:true,temp:hot ? 40 : 23,hum:64,updated:stamp,observationStatus:'current'});
             await page.waitForFunction(expected => document.getElementById('ledD6Info').textContent === expected,
                 `Rojo · ${hot ? 'Encendido' : 'Apagado'} — Temperatura ${hot ? '≥' : 'menor a'} ${String(threshold).replace('.', ',')} °C`);
         }
-        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'normal',d7:'dry'}, {...state.weather,stale:true});
-        assert.match(await page.locator('#ledD6Info').textContent(), /Datos meteorológicos antiguos/);
+        await contextCheck(ledState('auto', false, false), {...rainContext,d6:'unavailable',d7:'unavailable'}, {...state.weather,observationStatus:'old'});
+        assert.match(await page.locator('#ledD6Info').textContent(), /Observación antigua/);
+        await contextCheck(ledState('auto', false, true), {...rainContext,d6:'unavailable',d7:'forecast',window:true}, state.weather);
+        assert.equal(await page.locator('#ledD7Info').textContent(), 'Amarillo · Parpadeando — Lluvia prevista en 3 h');
         assert.doesNotMatch(await page.locator('.led-context').textContent(), /18\/10\/2026/);
         for (const on of [true, false]) {
             await contextCheck(ledState('manual', on), {...rainContext,d6:'manual',d7:'manual'});
@@ -546,22 +612,31 @@ const path = require('node:path');
                 `estado meteorologico en la esquina superior a ${width}px`);
             const compact = await page.evaluate(() => {
                 const checks = [];
-                for (const stale of [false, true]) for (const window of [false, true]) for (const hot of [false, true]) {
+                for (const observationStatus of ['current', 'old', 'unverified']) for (const window of [false, true]) for (const hot of [false, true]) {
                     mostrarContextoLed({mode:'auto',d6:hot,d7:false},
-                        {d6:hot ? 'hot' : 'normal',d7:'forecast',window,threshold:35}, {valid:true,temp:hot ? 36.2 : 23,stale});
+                        {d6:hot ? 'hot' : 'normal',d7:'forecast',window,threshold:35}, {valid:true,temp:hot ? 36.2 : 23,observationStatus});
                     const box = document.querySelector('.led-context');
                     checks.push(box.getBoundingClientRect().height <= 32 &&
                         [...box.children].every(line => line.scrollWidth <= line.clientWidth));
                 }
                 mostrarContextoLed({mode:'auto',d6:true,d7:true},
-                    {d6:'hot',d7:'rain',precip:0.4,threshold:35}, {valid:true,temp:36.2,stale:false});
+                    {d6:'hot',d7:'rain',precip:0.4,threshold:35}, {valid:true,temp:36.2,observationStatus:'current'});
                 checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Encendido — Lluvia reportada (0,4 mm)');
                 mostrarContextoLed({mode:'auto',d6:false,d7:false},
-                    {d6:'normal',d7:'rain_unconfirmed',threshold:35}, {valid:true,temp:23,stale:false});
+                    {d6:'normal',d7:'rain_unconfirmed',threshold:35}, {valid:true,temp:23,observationStatus:'current'});
                 const box = document.querySelector('.led-context');
                 checks.push(box.getBoundingClientRect().height <= 32 &&
                     [...box.children].every(line => line.scrollWidth <= line.clientWidth));
                 checks.push(document.getElementById('ledD7Info').textContent === 'Amarillo · Apagado — Lluvia sin confirmar');
+                for (const mode of ['auto', 'manual']) for (const on of [true, false]) {
+                    mostrarContextoLed({mode,d6:on,d7:on},
+                        {d6:'connection_alert',d7:'connection_alert'}, {valid:false,stale:false});
+                    checks.push(box.getBoundingClientRect().height <= 32 &&
+                        [...box.children].every(line => line.scrollWidth <= line.clientWidth));
+                    const label = mode === 'manual' ? `${on ? 'Encendido' : 'Apagado'} — Control manual` : 'Parpadeando — Sin conexión';
+                    checks.push(document.getElementById('ledD6Info').textContent === `Rojo · ${label}` &&
+                        document.getElementById('ledD7Info').textContent === `Amarillo · ${label}`);
+                }
                 return checks.every(Boolean);
             });
             assert.ok(compact, `dos lineas completas y compactas a ${width}px`);
@@ -631,9 +706,32 @@ const path = require('node:path');
         assert.ok(csvLines.every(line => line.split(',').length === 6));
         assert.equal(csvLines[1], '18/10/2026 05:10:00,26.8,52,,,');
         assert.equal(csvLines[2], '01/11/2026 12:00:00,27.1,54,32.4,64,01/11/2026 11:55:00');
+        const clearRequests = () => requests.filter(url => url.endsWith('/clearcsv')).length;
+        const beforeCancel = clearRequests();
+        cancelClear = true;
+        await page.locator('#btnClear').click();
+        cancelClear = false;
+        cancelClearPrompt = true;
+        await page.locator('#btnClear').click();
+        cancelClearPrompt = false;
+        assert.equal(clearRequests(), beforeCancel);
+        assert.equal(state.clears, 0);
+        clearPrompt = 'incorrect-fixture';
+        const unauthorized = page.waitForResponse(res => res.url().endsWith('/clearcsv'));
+        await page.locator('#btnClear').click();
+        assert.equal((await unauthorized).status(), 403);
+        assert.equal(state.clears, 0);
+        clearPrompt = 'fixture-clear-password';
         const clearRequest = page.waitForRequest(req => req.url().endsWith('/clearcsv'));
         await page.locator('#btnClear').click();
-        await clearRequest;
+        const sentClear = await clearRequest;
+        assert.equal(sentClear.method(), 'POST');
+        assert.equal(sentClear.headers().authorization, 'Bearer fixture-clear-password');
+        assert.equal(sentClear.postData(), null);
+        assert.ok(!sentClear.url().includes(clearPrompt));
+        assert.ok(!html.includes(clearPrompt));
+        assert.equal(await page.evaluate(() => localStorage.length), 0);
+        assert.equal((await context.cookies()).length, 0);
         assert.ok(state.clears > 0); // Solo borra la fixture de este servidor local.
         state.clearFailure = true;
         const clearError = page.waitForEvent('dialog', dialog => dialog.message() === 'Error al borrar el CSV.');
@@ -642,6 +740,142 @@ const path = require('node:path');
         assert.ok(dialogs.includes('Error al borrar el CSV.'));
         assert.deepEqual(errors, []);
         assert.equal(requests.filter(url => /api\.(weatherapi|telegram)\./.test(url)).length, 0);
+        // Contextos nuevos sin cache. La copia descargada simula una biblioteca
+        // disponible en cache y permite controlar una descarga lenta sin reintentos.
+        state.offline = false;
+        state.temp = 28; state.hum = 60; state.tempAvg = 26; state.humAvg = 50;
+        state.weather = {valid:true,temp:32,hum:64,updated:stamp,observationStatus:'current'};
+        state.led = ledState('auto', false);
+        state.ledContext = {...rainContext,d6:'normal',d7:'dry'};
+        for (const width of [390, 1280]) {
+            const isolated = await browser.newContext({viewport: {width, height: 900}});
+            const failedChartPage = await isolated.newPage();
+            const errors = [];
+            let dataRequests = 0;
+            failedChartPage.on('request', request => { if (request.url().endsWith('/data')) dataRequests++; });
+            failedChartPage.on('pageerror', error => errors.push(error.message));
+            await failedChartPage.route(`http://127.0.0.1:${server.address().port}/`, route =>
+                route.fulfill({contentType: 'text/html', body: html.replace('crearGraficos();',
+                    "crearGraficos(); throw new Error('simulated chart creation failure');")}));
+            await failedChartPage.route('https://**/*', route => route.request().url().includes('chart.js') ?
+                route.fulfill({contentType: 'application/javascript', body: chartFixture}) : route.abort());
+            await failedChartPage.goto(`http://127.0.0.1:${server.address().port}/`);
+            await failedChartPage.waitForFunction(() => document.getElementById('temp').textContent === '26.0');
+            assert.equal(await failedChartPage.evaluate(() => Object.keys(Chart.instances).length), 0);
+            assert.equal(await failedChartPage.locator('.chart-message:visible').count(), 4);
+            const requestsBefore = dataRequests;
+            await failedChartPage.waitForTimeout(5200);
+            assert.ok(dataRequests > requestsBefore);
+            assert.equal(await failedChartPage.locator('#sensorStatus').textContent(), 'Mediciones disponibles');
+            assert.ok(await failedChartPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            assert.deepEqual(errors, []);
+            await isolated.close();
+        }
+        for (const [scenario, width] of [
+            ...[320,360,390,430,680,768,1280].map(width => ['blocked',width]),
+            ['delayed',390], ['cached',390]
+        ]) {
+            const isolated = await browser.newContext({viewport:{width,height:900}});
+            const offlinePage = await isolated.newPage();
+            const failures = [];
+            let chartRequests = 0, dataRequests = 0, releaseChart;
+            const chartReady = new Promise(resolve => { releaseChart = resolve; });
+            offlinePage.on('pageerror', error => failures.push(error.message));
+            offlinePage.on('dialog', dialog => dialog.type() === 'confirm' ? dialog.dismiss() : dialog.accept());
+            offlinePage.on('request', request => { if (request.url().endsWith('/data')) dataRequests++; });
+            await offlinePage.route('https://**/*', async route => {
+                if (!route.request().url().includes('cdn.jsdelivr.net/npm/chart.js')) return route.abort();
+                chartRequests++;
+                if (scenario === 'blocked') return route.abort();
+                if (scenario === 'delayed') await chartReady;
+                return route.fulfill({status:200,contentType:'application/javascript',body:chartFixture});
+            });
+            await offlinePage.goto(`http://127.0.0.1:${server.address().port}`, {waitUntil:'domcontentloaded'});
+            await offlinePage.waitForFunction(() => document.getElementById('temp').textContent === '26.0');
+            const icons = await offlinePage.locator('.local-icon').evaluateAll(elements => elements.map(el => {
+                const svg = el.querySelector('svg');
+                const use = svg.querySelector('use');
+                const symbol = document.querySelector(use.getAttribute('href'));
+                const box = el.getBoundingClientRect();
+                const drawing = use.getBBox();
+                return el.textContent.trim() === '' && el.getAttribute('aria-hidden') === 'true' &&
+                    symbol && drawing.width > 0 && drawing.height > 0 && box.width > 0 && box.height > 0 &&
+                    box.left >= 0 && box.right <= innerWidth;
+            }));
+            assert.equal(icons.length, 12);
+            assert.ok(icons.every(Boolean), `SVG locales completos a ${width}px`);
+            assert.ok(await offlinePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            const metricIconsFit = await offlinePage.locator('.section-title').evaluateAll(titles => titles.every(title => {
+                const icon = title.querySelector('.local-icon').getBoundingClientRect();
+                const range = document.createRange(); range.selectNodeContents(title.lastChild);
+                return icon.right <= range.getBoundingClientRect().left;
+            }));
+            assert.ok(metricIconsFit, `iconos y etiquetas sin superposicion a ${width}px`);
+            const waitingFits = await offlinePage.evaluate(() => {
+                const temperature = document.getElementById('temp').textContent;
+                estadoSensorLocal('Último dato recibido · esperando /data', true);
+                const status = document.getElementById('sensorStatus');
+                const fits = status.getBoundingClientRect().right <= innerWidth &&
+                    document.documentElement.scrollWidth <= innerWidth &&
+                    document.getElementById('temp').textContent === temperature &&
+                    document.getElementById('temp').style.opacity === '0.65';
+                estadoSensorLocal('Mediciones disponibles');
+                return fits;
+            });
+            assert.ok(waitingFits, `último dato identificado sin overflow a ${width}px`);
+
+            await offlinePage.getByRole('button', {name:'Clear',exact:true}).isVisible().then(assert.ok);
+            await offlinePage.getByRole('button', {name:'.CSV',exact:true}).isVisible().then(assert.ok);
+            assert.equal(await offlinePage.locator('#hum').textContent(), '50');
+            assert.equal(await offlinePage.locator('#weatherTemp').textContent(), '32.0');
+            await offlinePage.waitForFunction(() => document.getElementById('csvFirst').textContent === '18/10/2026');
+            assert.match(await offlinePage.locator('#ledD7Info').textContent(), /Sin lluvia reportada/);
+            await offlinePage.locator('#ledSwitch').click();
+            await offlinePage.waitForFunction(() => document.getElementById('ledStatus').textContent === 'Manual · ON');
+            await offlinePage.locator('#ledAuto').click();
+            await offlinePage.waitForFunction(() => document.getElementById('ledStatus').textContent === 'Automático');
+            state.ledContext = {...rainContext,d6:'connection_alert',d7:'connection_alert'};
+            await offlinePage.evaluate(() => actualizarDatos());
+            await offlinePage.waitForFunction(() => document.getElementById('ledD7Info').textContent === 'Amarillo · Parpadeando — Sin conexión');
+            assert.equal(await offlinePage.locator('#ledD6Info').textContent(), 'Rojo · Parpadeando — Sin conexión');
+            state.ledContext = {...rainContext,d6:'normal',d7:'dry'};
+            const csvDownload = offlinePage.waitForEvent('download');
+            await offlinePage.locator('#btnCSV').click();
+            assert.equal((await csvDownload).suggestedFilename(), 'historial_prueba.csv');
+            const clearsBeforeCancel = state.clears;
+            await offlinePage.locator('#btnClear').click();
+            assert.equal(state.clears, clearsBeforeCancel);
+            state.offline = true;
+            await offlinePage.evaluate(() => actualizarDatos());
+            await offlinePage.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Sin conexión local');
+            state.offline = false;
+            await offlinePage.evaluate(() => actualizarDatos());
+            await offlinePage.waitForFunction(() => document.getElementById('weatherStatus').textContent === 'Observación vigente');
+            assert.ok(dataRequests >= 3);
+            if (scenario !== 'cached') {
+                assert.equal(await offlinePage.locator('.chart-message:visible').count(), 4);
+                assert.equal(await offlinePage.evaluate(() => typeof tempChart), 'undefined');
+                await offlinePage.screenshot({path:path.join(output,`charts-${scenario}-${width}.png`),fullPage:true});
+            }
+            if (scenario === 'delayed') releaseChart();
+            if (scenario === 'blocked') {
+                // Recuperacion explicita al recargar, sin reintentos en segundo plano.
+                await offlinePage.unroute('https://**/*');
+                await offlinePage.route('https://**/*', route => route.request().url().includes('cdn.jsdelivr.net/npm/chart.js') ?
+                    route.fulfill({status:200,contentType:'application/javascript',body:chartFixture}) : route.abort());
+                await offlinePage.reload({waitUntil:'domcontentloaded'});
+            }
+            await offlinePage.waitForFunction(() => graficosDisponibles && tempChart.data.datasets[0].data.length > 0);
+            const chartCount = await offlinePage.evaluate(() => {
+                inicializarGraficos(); inicializarGraficos();
+                return Object.keys(Chart.instances).length;
+            });
+            assert.equal(chartCount, 4);
+            assert.equal(await offlinePage.locator('.chart-message:visible').count(), 0);
+            assert.equal(chartRequests, 1);
+            assert.deepEqual(failures, []);
+            await isolated.close();
+        }
         fs.writeFileSync(path.join(output, 'layout-results.json'), JSON.stringify(layouts, null, 2));
         console.log('PASS: LED manual/auto, confirmaciones, errores HTTP/red y sincronizacion; escalones sin EWMA, historicos y polling 2 s; estados meteorologicos, luna, 4 graficos, CSV y 7 anchos sin overflow.');
         console.log('Capturas y resultados:', output);

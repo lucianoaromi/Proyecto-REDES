@@ -21,7 +21,7 @@ Implementado en `experiment/wifimanager`. No requiere bibliotecas nuevas.
 
 El Core ESP8266 3.1.2 instalado usa por defecto el rango PWM 0..255. El brillo
 automático original de D7 permanece en **15/255** (~5,9%). En manual se usa
-**64/255** (~25,1%) para aumentar la visibilidad sin llevarlo a conducción continua.
+**32/255** (~12,5%) para aumentar la visibilidad sin llevarlo a conducción continua.
 No se cambia el rango, la frecuencia PWM ni el nivel de tensión del GPIO.
 D6 conserva HIGH/LOW.
 

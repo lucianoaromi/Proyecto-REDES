@@ -16,3 +16,7 @@ const String CHAT_ID = "TU_TELEGRAM_CHAT_ID";
 // Prototipo WiFiManager: clave AP propia de 12 a 63 caracteres ASCII.
 // Vacia: el portal se rechaza; nunca se crea un AP abierto.
 const char* WIFI_CONFIG_AP_PASSWORD = "";
+
+// Borrado CSV: 1..64 caracteres ASCII sin espacios. Usar una clave larga y propia.
+// Vacia o ausente: se rechaza el borrado. No usar las claves de Wi-Fi o servicios.
+#define CSV_CLEAR_PASSWORD ""
