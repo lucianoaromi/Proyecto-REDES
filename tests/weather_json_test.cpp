@@ -42,6 +42,9 @@ static void require(bool value, const std::string &message) {
 }
 
 static bool same(const WeatherReadings &a, const WeatherReadings &b) {
+  for (unsigned i = 0; i < sizeof(a.forecast.starts) / sizeof(a.forecast.starts[0]); ++i) {
+    if (a.forecast.starts[i] != b.forecast.starts[i]) return false;
+  }
   return a.temperature == b.temperature && a.currentPrecip == b.currentPrecip &&
       a.conditionCode == b.conditionCode && a.humidity == b.humidity &&
       a.observedAt == b.observedAt &&
@@ -71,7 +74,9 @@ static WeatherReadings check(const std::string &label, FakeClient client, int le
   ++cases;
   FakeClock::ticks = start;
   if (start) client.nextByte = start;
-  const WeatherReadings previous = {-20, 9, 1000, 31, {}, 1794939300U};
+  WeatherReadings previous = {-20, 9, 1000, 31, {}, 1794939300U};
+  previous.forecast.capturedAt = forecastNow;
+  previous.forecast.add(midnight, true);
   WeatherReadings output = previous;
   size_t bytesRead = 0;
   WeatherJsonStatus status = readWeatherResponse<FakeClient, FakeClock>(
@@ -79,6 +84,7 @@ static WeatherReadings check(const std::string &label, FakeClient client, int le
   require(status == expected, label + " / estado " + std::to_string(static_cast<int>(status)));
   if (expected != WeatherJsonStatus::Ok) require(same(output, previous), label + " / estado anterior");
   require(bytesRead <= client.body.size(), label + " / longitud");
+  if (expected == WeatherJsonStatus::Ok) require(bytesRead == client.body.size(), label + " / cuerpo completo");
   if (expected == WeatherJsonStatus::Timeout) {
     require(static_cast<uint32_t>(FakeClock::ticks - start) == 3000, label + " / plazo total");
   }
@@ -260,6 +266,29 @@ int main() {
   forecast("48 horas filtradas", fullToday, fullTomorrow, RainForecastState::Dry);
   forecast("capacidad de hasta 50 horas filtradas", dry(-25) + "," + fullToday,
       fullTomorrow + "," + dry(24), RainForecastState::Dry);
+  const auto reorderedHour = "{\"ignored\":[],\"precip_mm\":0.4,\"chance_of_rain\":4,"
+      "\"will_it_rain\":1,\"time_\\u0065poch\":" + epoch(1) + "}";
+  const auto reordered = "{\"forecast\":{\"unknown\":{},\"forecastday\":[{\"hour\":[" +
+      dry(-1) + "],\"date\":\"2026-11-17\"},{\"hour\":[" + dry(0) + "," +
+      reorderedHour + "," + dry(2) + "," + dry(3) + "]}]},\"metadata\":{\"current\":99,"
+      R"json("opaque":[[],{},"escaped \n \" \u00F3",null,1.25E-3]},)json"
+      "\"curre\\u006et\":{\"humidity\":64,\"condition\":{\"code\":1000},"
+      "\"last_updated_epoch\":1794939300,\"precip_mm\":0.08,\"temp_c\":35}}";
+  const auto reorderedResult = check("campos reordenados y claves escapadas", reordered, WeatherJsonStatus::Ok);
+  require(reorderedResult.observedAt == 1794939300U &&
+      reorderedResult.forecast.stateAt(forecastNow) == RainForecastState::Rain,
+      "la hora de lluvia del segundo dia permanece disponible");
+  require(reorderedResult.forecast.stateAt(midnight + 2 * FORECAST_HOUR_SECONDS) ==
+      RainForecastState::Unavailable, "no se declara seca una ventana posterior sin cobertura");
+  for (const std::string bad : {"[1,]", "{\"a\":}", "1e+", "01", "\"bad\\x\"", "\"bad\\u00xz\""}) {
+    const auto malformed = valid.substr(0, valid.size() - 1) + ",\"unknown\":" + bad + "}";
+    check("JSON invalido en campo descartado", malformed, WeatherJsonStatus::InvalidJson);
+  }
+  check("current duplicado", valid.substr(0, valid.size() - 1) + ",\"current\":null}", WeatherJsonStatus::InvalidJson);
+  check("profundidad excesiva", valid.substr(0, valid.size() - 1) + ",\"extra\":" +
+      std::string(10, '[') + "0" + std::string(10, ']') + "}", WeatherJsonStatus::InvalidJson);
+  const auto damaged = reordered.substr(0, reordered.size() - 2);
+  check("lluvia valida seguida de cuerpo truncado", damaged, WeatherJsonStatus::InvalidJson);
   FakeClient noTime;
   noTime.body = hourlyFixture(fullToday, fullTomorrow);
   const auto currentOnly = check("sin NTP o sin espacio", noTime, -1, WeatherJsonStatus::Ok, 0, 0);
@@ -282,9 +311,9 @@ int main() {
   client.byteDelay = 40;
   check("goteo de bytes", client, -1, WeatherJsonStatus::Timeout);
   check("overflow de millis", client, -1, WeatherJsonStatus::Timeout, UINT32_MAX - 100);
+  client.body = hourlyFixture(fullToday, fullTomorrow);
+  client.byteDelay = 1;
+  check("timeout global durante arreglo horario", client, static_cast<int>(client.body.size()), WeatherJsonStatus::Timeout);
 
   std::cout << "PASS: " << cases << " casos; current, ventana horaria, tipos, truncamientos, framing y timeout.\n";
-  std::cout << "Capacidades del host: filtro=" << WEATHER_FILTER_CAPACITY
-            << ", documento=" << WEATHER_JSON_CAPACITY
-            << "; no son mediciones de heap del ESP8266.\n";
 }

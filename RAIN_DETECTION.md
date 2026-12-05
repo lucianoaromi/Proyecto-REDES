@@ -46,10 +46,12 @@ está seca. Un cuerpo válido permite actualizar las mediciones actuales aunque
 el pronóstico no esté disponible. Un fallo HTTP, TLS o de integridad del JSON
 conserva las últimas mediciones válidas.
 
-ArduinoJson 6.21.6 filtra el flujo HTTPS con capacidad para 50 horas en un
-documento temporal acotado. Solo se conservan hasta cinco horas en RAM entre
-consultas. Con poco heap o sin hora válida, se filtran solo los campos de
-`current`. El monitor serie informa el resultado sin imprimir claves.
+El lector recorre el flujo HTTPS hora por hora. ArduinoJson 6.21.6 decodifica
+los valores numéricos seleccionados y se conservan hasta cinco horas en RAM
+entre consultas. Se comprueba el cuerpo completo antes de publicar los datos.
+Con menos de 2.048 bytes de heap libre o sin hora válida, se omite el pronóstico.
+El monitor serie distingue falta de memoria, errores del cuerpo y cobertura
+insuficiente.
 
 La observación de WeatherAPI puede diferir de la lluvia en el punto donde está
 el ESP8266; un episodio breve puede comenzar y terminar entre consultas. Un

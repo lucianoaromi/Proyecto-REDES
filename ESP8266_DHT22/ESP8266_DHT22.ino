@@ -1096,16 +1096,20 @@ bool actualizarClimaApi() {
 
   WeatherReadings readings;
   size_t bytesRead = 0;
-  // Reservar margen para la red mientras el documento JSON comparte el heap con TLS.
-  const bool espacioPronostico = ESP.getFreeHeap() >= WEATHER_JSON_CAPACITY + 2048 &&
-                                 ESP.getMaxFreeBlockSize() >= WEATHER_JSON_CAPACITY;
+  // Mantener el margen para la red aunque el parser ya no reserve heap.
+  const bool espacioPronostico = ESP.getFreeHeap() >= 2048;
+  const uint32_t horaPronostico = espacioPronostico ? horaParaPronostico() : 0;
   WeatherJsonStatus status = readWeatherResponse<WiFiClient, WeatherJsonClock>(
-      *stream, http.getSize(), 3000, readings, bytesRead, espacioPronostico ? horaParaPronostico() : 0);
+      *stream, http.getSize(), 3000, readings, bytesRead, horaPronostico);
   http.end();
   Serial.printf_P(PSTR("[API] bytes procesados = %u\n"), static_cast<unsigned>(bytesRead));
   if (status != WeatherJsonStatus::Ok) {
     DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::ErrorRespuesta,
-                F("ERROR_RESPUESTA"), F("JSON incompleto o invalido"));
+                F("ERROR_RESPUESTA"), status == WeatherJsonStatus::NoMemory ? F("memoria JSON") :
+                status == WeatherJsonStatus::Timeout ? F("plazo del cuerpo agotado") :
+                status == WeatherJsonStatus::IncompleteBody ? F("cuerpo HTTP incompleto o con datos extra") :
+                status == WeatherJsonStatus::InvalidFields ? F("observacion invalida o incompleta") :
+                F("JSON invalido o truncado"));
     Serial.printf_P(PSTR("[API] Respuesta descartada (estado JSON %u); se conserva el clima anterior.\n"),
                   static_cast<unsigned>(status));
     return false;
@@ -1143,6 +1147,14 @@ bool actualizarClimaApi() {
   Serial.printf_P(PSTR("[API] D7 = %s | modo = %s | patron = %s | ultima consulta = OK\n"),
                 rainLedState ? "ON" : "OFF", ledApi.manual() ? "MANUAL" : "AUTO",
                 rainPatternEnabled ? "PRONOSTICO" : lluviaApi ? "LLUVIA ACTUAL" : "APAGADO");
+
+  if (!espacioPronostico) {
+    Serial.println(F("[API] Pronostico omitido: margen de heap insuficiente."));
+  } else if (!horaPronostico) {
+    Serial.println(F("[API] Pronostico omitido: hora no valida."));
+  } else if (estadoPronosticoApi == RainForecastState::Unavailable) {
+    Serial.println(F("[API] Pronostico no disponible: cobertura horaria insuficiente."));
+  }
 
   DIAG_ESTADO(ServicioDiag::WeatherAPI, EstadoDiag::Exito,
               F("EXITO"), F("HTTP 200 y JSON valido"));
