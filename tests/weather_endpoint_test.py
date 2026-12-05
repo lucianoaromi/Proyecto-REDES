@@ -170,7 +170,7 @@ int main() {
   actualizarLedsClima(ticks); emit();
   ticks += WEATHER_INTERVAL;
   actualizarLedsClima(ticks); emit();
-  lluviaApi = true; d7 = true; precipApi = 0.10f;
+  lluviaApi = true; d7 = true; precipApi = 1.50f;
   rainCriterionApi = RainCriterion::Measured;
   actualizarLedsClima(ticks); emit();
   weatherLastSuccessTime = weatherNow;
@@ -184,7 +184,7 @@ int main() {
   weatherObservedAt = static_cast<uint32_t>(weatherNow);
   weatherLastAttemptOk = true;
   estadoPronosticoApi = RainForecastState::Dry;
-  const float amounts[] = {0.02f, 0.08f, 0.09f, 0.10f, 0.15f, 0.15f, 0.09f, 0, 0.05f, 0.10f};
+  const float amounts[] = {0.02f, 0.10f, 1.49f, 1.50f, 1.51f, 1.50f, 0.09f, 0, 0.05f, 1.51f};
   const int codes[] = {1183, 1183, 1183, 1183, 1189, 1087, 1000, 1183, 1195, 1087};
   for (unsigned i = 0; i < 10; ++i) {
     precipApi = amounts[i]; conditionCodeApi = codes[i];
@@ -193,7 +193,7 @@ int main() {
     d7 = lluviaApi; emit();
   }
   lluviaApi = false; d7 = false; lluviaPronosticoApi = true;
-  rainCriterionApi = RainCriterion::Unconfirmed; precipApi = 0.15f; conditionCodeApi = 1087;
+  rainCriterionApi = RainCriterion::Unconfirmed; precipApi = 1.50f; conditionCodeApi = 1087;
   emit();
   lluviaPronosticoApi = false; estadoPronosticoApi = RainForecastState::Unavailable;
   emit();

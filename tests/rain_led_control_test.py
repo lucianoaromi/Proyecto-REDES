@@ -191,8 +191,10 @@ int main() {
   check(!ledApi.manual() && d6 == LOW && d7 == 0 && stopped(), "reinicio borra modo manual");
   struct RainCase { float precip; int code; bool confirmed; };
   const RainCase cases[] = {{0.02f,1183,false}, {0.08f,1183,false}, {0.09f,1183,false},
-      {0.10f,1183,true}, {0.15f,1189,true}, {0.15f,1087,false},
-      {0.09f,1000,false}, {0,1183,false}, {0.05f,1195,false}, {0.10f,1087,false}};
+      {0.10f,1183,false}, {0.15f,1189,false}, {0.15f,1087,false},
+      {0.09f,1000,false}, {0,1183,false}, {0.05f,1195,false},
+      {1.49f,1183,false}, {1.50f,1183,true}, {1.51f,1183,true},
+      {1.50f,1189,true}, {1.51f,1195,true}, {1.50f,1087,false}, {1.51f,1000,false}};
   pronosticoApi.capturedAt = firstEpoch;
   pronosticoApi.add(firstEpoch, true);
   for (const auto &test : cases) {
@@ -210,11 +212,11 @@ int main() {
       check(d7 == 32, "pronostico parpadea pese a lluvia actual sin confirmar");
     }
     manual(false);
-    applyCurrent({0.15f, 1183});
+    applyCurrent({1.5f, 1183});
     actualizarPatronLluvia();
     check(d7 == 0 && stopped(), "manual OFF domina lluvia confirmada");
     manual(true);
-    applyCurrent({0.15f, 1087});
+    applyCurrent({1.5f, 1087});
     actualizarPatronLluvia();
     check(d7 == 32 && stopped(), "manual ON domina criterio no confirmado");
     automatic();
@@ -222,7 +224,7 @@ int main() {
   }
   ledApi.begin();
   tempApi = 40;
-  applyCurrent({0.15f, 1183});
+  applyCurrent({1.5f, 1183});
   actualizarPatronLluvia();
   check(d6 == HIGH && d7 == 32, "clima antes de alerta");
   ledApi.connectionAlert(true);
@@ -259,7 +261,7 @@ int main() {
 
   // Repetir la publicación real del mismo current durante dos horas.
   automatic();
-  const Readings wet = {0.2f, 1183, 36, 72, firstEpoch, {}};
+  const Readings wet = {1.5f, 1183, 36, 72, firstEpoch, {}};
   for (unsigned minute = 0; minute <= 120; minute += 10) {
     ticks += WEATHER_INTERVAL;
     simulatedEpoch = firstEpoch + minute * 60;
@@ -287,7 +289,7 @@ int main() {
   manual(true); simulatedEpoch += 1801;
   RainForecast nearby; nearby.capturedAt = static_cast<uint32_t>(simulatedEpoch);
   nearby.add(nearby.capturedAt, true);
-  publish({0.2f,1183,36,72,firstEpoch,nearby});
+  publish({1.5f,1183,36,72,firstEpoch,nearby});
   check(ledApi.manual() && d6 && d7 == 32 && stopped(), "manual domina caducidad y pronostico");
   automatic();
   check(!d6 && rainPatternEnabled && rainWindowActive && !d7, "salir de manual restaura solo pronostico vigente");
@@ -299,7 +301,7 @@ int main() {
   check(d6 && d7 == 32 && stopped(), "alerta domina pese a expiracion");
   ledApi.connectionAlert(false);
   check(!d6 && !d7 && stopped(), "recuperar red no restaura datos caducados");
-  weatherObservedAt = static_cast<uint32_t>(simulatedEpoch); applyCurrent({0.1f,1183});
+  weatherObservedAt = static_cast<uint32_t>(simulatedEpoch); applyCurrent({1.5f,1183});
   check(d6 && d7 == 32 && stopped(), "nueva observacion recupera automatismos");
   std::cout << "PASS: " << checks << " comprobaciones D6/D7, PWM y callbacks Ticker reales.\n";
 }

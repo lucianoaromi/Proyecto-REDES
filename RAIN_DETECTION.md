@@ -1,13 +1,13 @@
 # Detección de lluvia en D7
 
 WeatherAPI se consulta cada 10 minutos mediante el endpoint `forecast.json` ya existente.
-`RAIN_THRESHOLD_MM` está centralizado en `0,10 mm`. D7 se enciende de forma fija
+`RAIN_THRESHOLD_MM` está centralizado en `1,5 mm`. D7 se enciende de forma fija
 cuando se cumplen simultáneamente `current.precip_mm >= RAIN_THRESHOLD_MM`
 y `isCurrentRainCode(current.condition.code)`. Con precipitación suficiente
 y un código que no confirma lluvia, se informa «Lluvia sin confirmar» cuando
-el pronóstico no activa su patrón. Por ejemplo, 0,15 mm con
+el pronóstico no activa su patrón. Por ejemplo, 1,5 mm con
 1087 (posibles tormentas eléctricas) o 1000 (despejado) no activan el encendido fijo.
-Con una medición positiva inferior a 0,10 mm, la interfaz informa
+Con una medición positiva inferior a 1,5 mm, la interfaz informa
 «Precipitación bajo umbral» cuando el pronóstico está disponible y no activa su
 patrón. Si `precip_mm` vale 0, los códigos de condición que
 describen lluvia presente se conservan como información complementaria bajo umbral:
@@ -19,6 +19,8 @@ Una llovizna puede tener `precip_mm = 0` por el límite de medición o redondeo,
 ese código por sí solo no anula el umbral ni activa D7.
 Una precipitación desde el umbral acompañada por uno de los códigos admitidos
 se muestra como «Lluvia reportada», con los milímetros recibidos.
+La comparación es inclusiva (`>=`). Con el código 1183, 1,49 mm queda bajo
+el umbral, mientras que 1,50 mm y 1,51 mm confirman lluvia actual.
 El monitor serie muestra ambos resultados de validación, el criterio combinado,
 el pronóstico y el estado de D7.
 

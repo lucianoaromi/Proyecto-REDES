@@ -105,7 +105,7 @@ static std::string hourlyFixture(const std::string &today, const std::string &to
 }
 
 int main() {
-  require(RAIN_THRESHOLD_MM == 0.10f, "umbral definitivo de lluvia actual");
+  require(RAIN_THRESHOLD_MM == 1.5f, "umbral configurado de lluvia actual: 1,5 mm");
   require(currentRainCriterion(0, 1000) == RainCriterion::None, "sin lluvia");
   require(currentRainCriterion(0, 1030) == RainCriterion::None, "niebla no es lluvia");
   require(currentRainCriterion(0, 1063) == RainCriterion::None, "lluvia posible no es actual");
@@ -120,27 +120,29 @@ int main() {
   require(currentRainCriterion(0, 1186) == RainCriterion::None, "lluvia intermitente no confirma lluvia actual");
   require(currentRainCriterion(0.02f, 1000) == RainCriterion::BelowThreshold, "0,02 mm bajo umbral");
   require(currentRainCriterion(0.07f, 1000) == RainCriterion::BelowThreshold, "0,07 mm bajo umbral");
-  for (float precip : {0.02f, 0.08f, 0.09f}) {
+  for (float precip : {0.02f, 0.08f, 0.09f, 0.10f, 0.15f, 0.19f, 0.20f, 0.50f, 1.00f, 1.49f}) {
     for (int code : {1000, 1087, 1183}) {
       require(currentRainCriterion(precip, code) == RainCriterion::BelowThreshold,
-          "precipitacion inferior a 0,10 mm no confirma lluvia");
+          "precipitacion inferior a 1,5 mm no confirma lluvia");
     }
   }
-  for (float precip : {0.10f, 0.15f, 0.19f, 0.20f, 0.50f, 1.00f}) {
+  for (float precip : {1.50f, 1.51f, 2.00f, 5.00f}) {
     require(currentRainCriterion(precip, 1000) == RainCriterion::Unconfirmed, "despejado no confirma lluvia");
     require(currentRainCriterion(precip, 1087) == RainCriterion::Unconfirmed, "tormenta posible no confirma lluvia");
     require(currentRainCriterion(precip, 1183) == RainCriterion::Measured, "precipitacion y lluvia ligera");
   }
-  require(currentRainCriterion(0.15f, 1189) == RainCriterion::Measured, "0,15 mm y lluvia moderada");
+  require(currentRainCriterion(1.50f, 1189) == RainCriterion::Measured, "1,5 mm y lluvia moderada: limite inclusivo");
   require(currentRainCriterion(0.05f, 1195) == RainCriterion::BelowThreshold, "lluvia intensa bajo umbral");
   for (int code : {1153, 1168, 1171, 1183, 1189, 1195, 1198, 1201, 1240, 1243, 1246, 1276}) {
     require(isCurrentRainCode(code), "codigo de lluvia presente conservado");
-    require(currentRainCriterion(0.10f, code) == RainCriterion::Measured, "lluvia presente desde el umbral definitivo");
+    require(currentRainCriterion(1.49f, code) == RainCriterion::BelowThreshold, "codigo de lluvia no anula el limite inferior");
+    require(currentRainCriterion(1.50f, code) == RainCriterion::Measured, "lluvia presente en el umbral inclusivo");
+    require(currentRainCriterion(1.51f, code) == RainCriterion::Measured, "lluvia presente por encima del umbral");
     require(currentRainCriterion(0, code) == RainCriterion::Condition, "codigo sin precipitacion no confirma");
   }
   require(currentRainCriterion(0.02f, 1183) == RainCriterion::BelowThreshold, "codigo lluvia no anula umbral");
   require(currentRainCriterion(0.07f, 1153) == RainCriterion::BelowThreshold, "llovizna bajo umbral no activa D7");
-  require(currentRainCriterion(0.2f, 1063) == RainCriterion::Unconfirmed, "ambos criterios obligatorios");
+  require(currentRainCriterion(1.5f, 1063) == RainCriterion::Unconfirmed, "ambos criterios obligatorios");
   const std::string valid = fixture();
   WeatherReadings expected = {35, 0.85f, 1000, 64, {}, 0};
   expected.forecast.capturedAt = forecastNow;
