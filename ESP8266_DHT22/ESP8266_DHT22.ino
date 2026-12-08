@@ -2434,7 +2434,7 @@ static void atenderClienteHTTP() {
 <body>
     <!-- LOCAL_ICONS_BEGIN -->
     <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
-        <symbol id="icon-sensors" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8 7a7 7 0 0 0 0 10m8-10a7 7 0 0 1 0 10M4 3a12 12 0 0 0 0 18M20 3a12 12 0 0 1 0 18"/></symbol>
+        <symbol id="icon-sensors" viewBox="-2 -2 28 28"><circle cx="12" cy="12" r="2"/><path d="M8 7a7 7 0 0 0 0 10m8-10a7 7 0 0 1 0 10M4 3a12 12 0 0 0 0 18M20 3a12 12 0 0 1 0 18"/></symbol>
         <symbol id="icon-devices" viewBox="0 0 24 24"><path d="M14 17H2V4h18v5M1 20h12"/><rect x="16" y="11" width="6" height="10" rx="1"/></symbol>
         <symbol id="icon-wb_sunny" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
         <symbol id="icon-water_drop" viewBox="0 0 24 24"><path d="M12 2S5 10 5 15a7 7 0 0 0 14 0c0-5-7-13-7-13Z M8 15a4 4 0 0 0 4 4"/></symbol>
