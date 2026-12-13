@@ -30,6 +30,7 @@
 #include "wifi_provisioning.h"
 #include "http_timing_diagnostics.h"
 #include "led_api_control.h"
+#include "weather_buzzer.h"
 // CONNECTIVITY_ALERT_BEGIN
 #include "connectivity_monitor.h"
 #include "connectivity_probe.h"
@@ -218,6 +219,16 @@ WiFiEventHandler wifiAsociadaDiag;
 WiFiEventHandler wifiDesconectadaDiag;
 WiFiEventHandler wifiIpv4Diag;
 WiFiEventHandler wifiDhcpDiag;
+
+constexpr bool BUZZER_ENABLED = true;
+constexpr uint8_t BUZZER_PIN = D8; // GPIO15, debe estar en LOW durante el arranque.
+constexpr unsigned int BUZZER_FREQUENCY_HZ = 3000;
+constexpr uint16_t BUZZER_DURATION_MS = 150;
+constexpr uint16_t BUZZER_GAP_MS = 180;
+static_assert(BUZZER_FREQUENCY_HZ > 0 && BUZZER_FREQUENCY_HZ <= 20000, "Frecuencia fuera del rango de tone()");
+static_assert(BUZZER_DURATION_MS > 0 && BUZZER_DURATION_MS <= 10000, "Duracion fuera del rango seguro de tone()");
+WeatherBuzzer weatherBuzzer(BUZZER_ENABLED, BUZZER_PIN, BUZZER_FREQUENCY_HZ,
+                            BUZZER_DURATION_MS, BUZZER_GAP_MS);
 
 // Con cola HTTP, conceder un turno externo tras un periodo de polling de /data.
 constexpr uint32_t EXTERNAL_MAX_HTTP_WAIT_MS = 2000;
@@ -1329,6 +1340,7 @@ void setup() {
   pinMode(LED_API, OUTPUT);
   pinMode(LED_RAIN, OUTPUT);   // NUEVO
   ledApi.begin();
+  weatherBuzzer.begin();
 
   DIAG_ESTADO(ServicioDiag::Telegram, EstadoDiag::Pendiente,
               F("PENDIENTE"), F("aviso de inicio"));
@@ -1391,6 +1403,18 @@ void setup() {
 // =============================
 // LOOP PRINCIPAL
 // =============================
+static void atenderBuzzer() {
+  WeatherSound sound = WeatherSound::Unavailable;
+  if (!MODO_PRUEBA_LLUVIA && weatherLastAttemptOk && !weatherQueryError &&
+      WiFi.status() == WL_CONNECTED && !connectivity.alarm()) {
+    if (lluviaApi) sound = WeatherSound::Rain;
+    else if (lluviaPronosticoApi) sound = WeatherSound::Forecast;
+    else if (estadoObservacion == WeatherObservation::State::Current &&
+             estadoPronosticoApi == RainForecastState::Dry) sound = WeatherSound::Dry;
+  }
+  weatherBuzzer.tick(millis(), sound, ledApi.manual(), ledApi.manualOn());
+}
+
 // Mantener los buffers del servidor fuera de la pila de las operaciones HTTPS.
 static void atenderClienteHTTP() __attribute__((noinline));
 
@@ -1505,6 +1529,7 @@ void loop() {
 
 // 1) SIEMPRE: actualizar LED de lluvia primero (rápido, sin bloqueos)
   actualizarLedsClima(ahora);
+  atenderBuzzer();
 
 // 2) Lectura DHT + alerta
   if (ahora - lastRead > READ_INTERVAL_MS) {

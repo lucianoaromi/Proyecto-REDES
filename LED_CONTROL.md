@@ -36,6 +36,49 @@ el repositorio no especifica las resistencias ni el circuito de cada LED.
 La prueba física debe verificar resistencias limitadoras adecuadas y la corriente
 de ambos LEDs encendidos. PWM reduce la corriente media, no la corriente de pico.
 
+## Aviso sonoro
+
+El buzzer usa **D8 (GPIO15)** y se atiende desde `loop()`. Emitirá un pitido al
+entrar en lluvia actual confirmada y dos al entrar en pronóstico sin lluvia
+actual confirmada. Los Ticker de D7 no disparan el buzzer. Una ventana seca
+con observación vigente permite anunciar el próximo episodio. Si falla la
+consulta, se pierde la conexión o el estado queda indeterminado, se cancela
+la secuencia meteorológica y se conserva el último estado conocido para
+evitar repetir el aviso al recuperar los datos.
+
+El paso a **Manual ON** emite un solo pitido de prueba. El modo manual silencia
+los avisos meteorológicos y sigue observando el estado del clima. Cambiar a
+**Manual OFF** o **Automático** cancela la secuencia en curso. Repetir un PUT que
+ya dejó los LEDs en Manual ON tampoco repite el sonido.
+
+En el sketch se pueden configurar `BUZZER_ENABLED`, `BUZZER_FREQUENCY_HZ`
+(3000 Hz), `BUZZER_DURATION_MS` (150 ms) y `BUZZER_GAP_MS` (180 ms de silencio).
+`tone()` del Core 3.1.2 finaliza el pulso por duración. El bucle programa
+el segundo pitido con `millis()`, por lo que una operación existente que ocupe
+el bucle puede alargar la pausa. El generador de tonos comparte Timer1 con el
+PWM del Core, pero solo desactiva el PWM del pin usado por el tono. El PWM
+de D7 sigue en GPIO13 y sus Ticker usan temporizadores SDK.
+
+**GPIO15 debe permanecer en LOW al encender o reiniciar el ESP8266**, porque
+su nivel interviene en la selección del modo de arranque. Verificar que el
+pull-down de la placa mantenga ese nivel con el circuito del buzzer conectado,
+incluso si su fuente ya está encendida. Evitar drivers o módulos que eleven
+GPIO15 durante el arranque. [Selección del modo de arranque (Espressif)](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html)
+
+**El consumo del buzzer sigue sin conocerse.** Antes de conectarlo, identificar
+el componente y verificar su tensión nominal, polaridad y corriente. Usar D8
+solo como señal de 3,3 V para un transistor o MOSFET adecuado. Alimentar el buzzer
+desde una fuente acorde con sus especificaciones, unir las masas y evitar que
+la tensión de alimentación de la carga llegue a GPIO15. Si la carga es inductiva
+y carece de protección, usar un diodo de rueda libre. [Ficha técnica ESP8266EX](https://www.espressif.com/sites/default/files/documentation/0a-esp8266ex_datasheet_en.pdf)
+
+Un transductor pasivo compatible reproduce la frecuencia de excitación. Un
+buzzer activo suele generar su propio tono con alimentación continua y puede
+responder de forma distinta al ser conmutado a 3000 Hz. El volumen depende
+del transductor y de la amplitud de la señal dentro de sus especificaciones.
+La frecuencia configura el tono, y el volumen solo puede regularse si el
+hardware o su driver admiten ese ajuste.
+
 ## HTTP
 
 | Solicitud | Resultado |

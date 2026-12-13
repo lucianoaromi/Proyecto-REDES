@@ -12,23 +12,30 @@ root = Path(__file__).resolve().parents[1]
 source = (root / "ESP8266_DHT22/ESP8266_DHT22.ino").read_text(encoding="utf-8")
 names = ["toggleRainLed", "stopRainWindow", "startRainWindow", "disableRainPattern",
          "enableRainPattern", "actualizarPatronLluvia", "cambiarControlLluvia",
-         "estadoLedLluvia", "actualizarLedsClima"]
+         "estadoLedLluvia", "actualizarLedsClima", "atenderBuzzer", "actualizarFiltro", "leerDHT"]
 
 def function(name):
-    match = re.search(r"^(?:void|bool) (?:IRAM_ATTR )?" + name + r"\([^\n]*\) \{", source, re.M)
+    match = re.search(r"^(?:static )?(?:void|bool) (?:IRAM_ATTR )?" + name + r"\([^\n]*\) \{", source, re.M)
     assert match, name
     return source[match.start():source.index("\n}", match.start()) + 2]
 
 constants = "\n".join(re.search(r"^const [^\n]*\b" + name + r"\s*=[^;]*;", source, re.M).group()
                       for name in ["BRILLO_LLUVIA", "BRILLO_LLUVIA_MANUAL", "RAIN_BLINK_INTERVAL",
                                    "RAIN_BURST_DURATION", "RAIN_BURST_PERIOD", "MODO_PRUEBA_LLUVIA",
-                                   "MIN_TLS_TIME", "WEATHER_INTERVAL"])
+                                   "MIN_TLS_TIME", "WEATHER_INTERVAL", "ALPHA_FILTRO", "OFFSET_TEMP", "OFFSET_HUM"])
 globals_cpp = source[source.index("bool  lluviaApi"):source.index("unsigned long lastWeatherCheck")]
+buzzer_config = source[source.index("constexpr bool BUZZER_ENABLED"):
+                       source.index("\n\n", source.index("WeatherBuzzer weatherBuzzer"))]
 publish = source[source.index("  tempApi = readings.temperature;"):source.index('  Serial.printf_P(PSTR("[API] Temp API')]
 # Verificar también los puntos de integración que pueden devolver las salidas al automático.
 assert "actualizarLedsClima(millis());" in source[source.index("if (!active) {"):source.index("ledApi.connectionAlert(active);")]
 assert "actualizarLedsClima(millis());" in source[source.index("clearHeaders.authorize"):source.index("if (ledApi.handleRequest")]
+loop = function("loop")
+assert loop.index("actualizarLedsClima(ahora);") < loop.index("atenderBuzzer();") < loop.index("leerDHT()")
+assert loop.index("leerDHT()") < loop.index("atenderClienteHTTP();")
+assert source.count("atenderBuzzer();") == 1
 prefix = r'''
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -37,11 +44,14 @@ prefix = r'''
 #define IRAM_ATTR
 #define HIGH 1
 #define LOW 0
-const uint8_t LED_API = 12, LED_RAIN = 13;
+#define OUTPUT 1
+const uint8_t LED_API = 12, LED_RAIN = 13, D8 = 15;
 struct Write { int pin, value; };
 std::vector<Write> writes;
 int d6 = 0, d7 = 0;
+bool buzzerLow = false, buzzerOutput = false;
 void digitalWrite(unsigned char pin, int value) {
+  if (pin == D8 && value == LOW) { buzzerLow = true; return; }
   if (pin != LED_API) std::abort();
   d6 = value; writes.push_back({pin,value});
 }
@@ -51,6 +61,37 @@ void analogWrite(unsigned char pin, int value) {
 }
 unsigned long ticks = 0;
 unsigned long millis() { return ticks; }
+struct Pulse { uint32_t at; unsigned int frequency; unsigned long duration; };
+std::vector<Pulse> pulses;
+unsigned stops = 0;
+bool toneStopped = true;
+bool toneActive() {
+  return !toneStopped && static_cast<uint32_t>(ticks - pulses.back().at) < pulses.back().duration;
+}
+void pinMode(uint8_t pin, uint8_t mode) {
+  if (pin != D8 || mode != OUTPUT || !buzzerLow) std::abort();
+  buzzerOutput = true;
+}
+void tone(uint8_t pin, unsigned int frequency, unsigned long duration) {
+  if (pin != D8 || !buzzerOutput || toneActive()) std::abort();
+  pulses.push_back({static_cast<uint32_t>(ticks), frequency, duration});
+  toneStopped = false;
+}
+void noTone(uint8_t pin) {
+  if (pin != D8) std::abort();
+  ++stops;
+  toneStopped = true;
+}
+constexpr int WL_CONNECTED = 1;
+struct { int value = WL_CONNECTED; int status() const { return value; } } WiFi;
+struct { bool lost = false; bool alarm() const { return lost; } } connectivity;
+struct {
+  int reads = 0;
+  float readTemperature() { ++reads; return 20; }
+  float readHumidity() { ++reads; return 50; }
+} dht;
+float TEMPERATURA = 0, HUMEDAD = 0, tempFiltrada = NAN, humFiltrada = NAN;
+float tempMin = 200, tempMax = -100, humMin = 100, humMax = 0;
 void (*duringDetach)() = nullptr;
 struct Ticker {
   void (*callback)() = nullptr;
@@ -74,6 +115,7 @@ struct Ticker {
   }
 };
 #include "led_api_control.h"
+#include "weather_buzzer.h"
 #include "rain_detection.h"
 #include "rain_forecast.h"
 #include "weather_observation.h"
@@ -127,6 +169,91 @@ void manual(bool on) {
   check(ledApi.manual(), "modo manual");
   check(d6 == (on ? HIGH : LOW) && d7 == (on ? BRILLO_LLUVIA_MANUAL : 0), "ambos GPIO");
   check(stopped() && !rainPatternEnabled && !rainWindowActive, "Ticker desarmados");
+}
+void testBuzzer() {
+  ledApi.begin();
+  weatherBuzzer.begin();
+  check(buzzerOutput && buzzerLow && pulses.empty(), "buzzer inactivo en arranque");
+  ticks = 1000;
+  simulatedEpoch = firstEpoch;
+  weatherLastAttemptOk = false;
+  RainForecast dry;
+  dry.capturedAt = firstEpoch;
+  for (uint32_t i = 0; i < 4; ++i) dry.add(firstEpoch + i * FORECAST_HOUR_SECONDS, false);
+  RainForecast forecast = dry;
+  forecast.add(firstEpoch, true);
+  const Readings dryNow = {0, 1000, 36, 72, firstEpoch, dry};
+  const Readings forecastNow = {0, 1000, 36, 72, firstEpoch, forecast};
+  const Readings rainNow = {RAIN_THRESHOLD_MM, 1183, 36, 72, firstEpoch, forecast};
+
+  atenderBuzzer();
+  publish(dryNow); atenderBuzzer();
+  check(pulses.empty(), "sin tono con datos ausentes o tiempo seco");
+  publish(forecastNow); atenderBuzzer();
+  check(pulses.size() == 1 && pulses[0].at == 1000 && pulses[0].duration == 150 &&
+        pulses[0].frequency == 3000 && toneActive(), "primer pitido al iniciar pronostico");
+  const auto beforeCheck = ticks;
+  command("GET /led HTTP/1.1");
+  check(leerDHT() && dht.reads == 2 && ticks == beforeCheck && toneActive(),
+        "HTTP y lectura DHT reales ejecutados durante tono simulado");
+  ticks = 1150; atenderBuzzer();
+  check(pulses.size() == 1 && !toneActive(), "fin autonomo del primer tono");
+  ticks = 1329; atenderBuzzer();
+  check(pulses.size() == 1, "separacion de 180 ms");
+  ticks = 1330; atenderBuzzer();
+  check(pulses.size() == 2 && pulses.back().at == 1330, "segundo pitido puntual");
+  ticks = 61000; rainWindowEndTicker.fire(); atenderBuzzer();
+  ticks = 301000; rainBurstTicker.fire(); rainBlinkTicker.fire(); atenderBuzzer();
+  check(pulses.size() == 2, "rafagas y parpadeos no repiten el sonido");
+
+  publish(rainNow); atenderBuzzer();
+  check(pulses.size() == 3 && toneActive() && d6 == HIGH && d7 == 32,
+        "pronostico a lluvia actual emite un pitido y preserva salidas");
+  ticks += 1000; atenderBuzzer();
+  weatherLastAttemptOk = false; weatherQueryError = true; atenderBuzzer();
+  check(pulses.size() == 3, "fallo de consulta con lluvia vigente es silencioso");
+  publish(rainNow); atenderBuzzer();
+  WiFi.value = 0; atenderBuzzer();
+  WiFi.value = WL_CONNECTED; connectivity.lost = true; atenderBuzzer();
+  connectivity.lost = false; atenderBuzzer();
+  check(pulses.size() == 3, "corte y recuperacion no repiten lluvia actual");
+
+  manual(true); atenderBuzzer();
+  check(pulses.size() == 4 && toneActive(), "PUT manual ON emite un pitido de prueba");
+  manual(true); atenderBuzzer();
+  publish(forecastNow); atenderBuzzer();
+  check(pulses.size() == 4, "PUT repetido y cambios meteorologicos en manual son silenciosos");
+  manual(false); atenderBuzzer();
+  check(pulses.size() == 4 && !toneActive() && stops == 1, "PUT manual OFF cancela sin emitir");
+  automatic(); atenderBuzzer();
+  check(pulses.size() == 4, "volver a automatico sincroniza el estado sin emitir");
+  ticks += 330; atenderBuzzer();
+  check(pulses.size() == 4, "sin segundo pitido pendiente tras manual");
+
+  publish(dryNow); atenderBuzzer();
+  publish(forecastNow); atenderBuzzer();
+  const uint32_t forecastStarted = static_cast<uint32_t>(ticks);
+  check(pulses.size() == 5 && toneActive(), "otro episodio permite una alerta nueva");
+  ticks = forecastStarted + 100; publish(rainNow); atenderBuzzer();
+  check(pulses.size() == 6 && stops == 2, "lluvia reemplaza el aviso incompleto de pronostico");
+  ticks = forecastStarted + 330; atenderBuzzer();
+  check(pulses.size() == 6, "sin segundo pitido del pronostico reemplazado");
+  publish(dryNow); atenderBuzzer();
+  publish(forecastNow); atenderBuzzer();
+  weatherQueryError = true; atenderBuzzer();
+  ticks += 330; publish(forecastNow); atenderBuzzer();
+  check(pulses.size() == 7 && !toneActive(), "error cancela segundo pitido sin duplicar al recuperar");
+
+  WeatherBuzzer disabled(false, D8, 3000, 150, 180);
+  disabled.begin(); disabled.tick(static_cast<uint32_t>(ticks), WeatherSound::Rain, false, false);
+  disabled.tick(static_cast<uint32_t>(ticks), WeatherSound::Rain, true, true);
+  check(pulses.size() == 7, "configuracion deshabilitada es silenciosa incluso en manual");
+  WeatherBuzzer wrapping(true, D8, 3000, 150, 180);
+  ticks = UINT32_MAX - 100; wrapping.tick(static_cast<uint32_t>(ticks), WeatherSound::Forecast, false, false);
+  ticks = 228; wrapping.tick(228, WeatherSound::Forecast, false, false);
+  check(pulses.size() == 8, "separacion antes del limite al desbordar millis");
+  ticks = 229; wrapping.tick(229, WeatherSound::Forecast, false, false);
+  check(pulses.size() == 9 && pulses.back().at == 229, "segundo tono tras desbordar millis");
 }
 int main() {
   ledApi.begin();
@@ -303,20 +430,23 @@ int main() {
   check(!d6 && !d7 && stopped(), "recuperar red no restaura datos caducados");
   weatherObservedAt = static_cast<uint32_t>(simulatedEpoch); applyCurrent({0.75f,1183});
   check(d6 && d7 == 32 && stopped(), "nueva observacion recupera automatismos");
-  std::cout << "PASS: " << checks << " comprobaciones D6/D7, PWM y callbacks Ticker reales.\n";
+  testBuzzer();
+  std::cout << "PASS: " << checks << " comprobaciones D6/D7, PWM, Ticker y buzzer con HTTP y DHT simulados.\n";
 }
 '''
 args.output.mkdir(parents=True, exist_ok=True)
 cpp = args.output / "rain_led_under_test.cpp"
-cpp.write_text(prefix + constants + "\n" + globals_cpp + "\n" +
+cpp.write_text(prefix + constants + "\n" + globals_cpp + "\n" + buzzer_config + "\n" +
                "\n".join(function(name) for name in names) +
                "\n#define time(ignored) horaSincronizadaActual()\nvoid publish(Readings readings) {\n" +
                publish + "}\n#undef time\n" + suffix, encoding="utf-8")
 binary = args.output / "rain_led_test.exe"
 include = str(root / "ESP8266_DHT22")
 if Path(args.compiler).stem.lower() == "cl":
+    # El filtro original del DHT utiliza literales double para operaciones float.
     cmd = [args.compiler, "/nologo", "/std:c++17", "/EHsc", "/W4", "/WX", "/utf-8",
-           "/I" + include, str(cpp), "/Fo" + str(binary.with_suffix(".obj")), "/Fe" + str(binary)]
+           "/wd4244", "/wd4305", "/I" + include, str(cpp),
+           "/Fo" + str(binary.with_suffix(".obj")), "/Fe" + str(binary)]
 else:
     cmd = [args.compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I" + include,
            str(cpp), "-o", str(binary)]

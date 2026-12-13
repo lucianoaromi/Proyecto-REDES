@@ -12,6 +12,7 @@ class LedApiControl {
       : pin_(pin), rainMode_(rainMode), rainState_(rainState) {}
 
   bool manual() const { return manual_; }
+  bool manualOn() const { return manual_ && on_; }
   bool automaticOn() const { return automaticOn_; }
   bool automaticBlocked() const { return manual_ || connectionAlert_; }
 
